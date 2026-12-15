@@ -82,7 +82,7 @@ def to_numeric_cols(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
 
 # --- Sidebar Controls ---
 st.sidebar.header("Controls")
-if st.sidebar.button("🔄 Refresh Databricks Cache", use_container_width=True):
+if st.sidebar.button("🔄 Refresh Databricks Cache", width="stretch"):
     st.cache_data.clear()
     st.rerun()
 
@@ -204,7 +204,7 @@ with tab_squad:
                     ["slot", "player_name", "position", "team", "horizon_score", "next_3_opponents"]
                 ]
             )
-            st.dataframe(bench_df, use_container_width=True, hide_index=True)
+            st.dataframe(bench_df, width="stretch", hide_index=True)
 
         st.subheader("Full 15-Man Squad Breakdown")
         st.dataframe(
@@ -216,7 +216,7 @@ with tab_squad:
                     "next_3_avg_fdr", "horizon_score",
                 ]
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -282,7 +282,7 @@ with tab_transfers:
             chart_recs["move"] = chart_recs["out_name"] + " → " + chart_recs["in_name"]
             st.bar_chart(chart_recs.set_index("move")["horizon_score_gain"])
 
-            st.dataframe(filtered_recs, use_container_width=True, hide_index=True)
+            st.dataframe(filtered_recs, width="stretch", hide_index=True)
 
 # =========================================================
 # TAB 3: GLOBAL PLAYER SCOUTING (fpl_metrics)
@@ -357,7 +357,7 @@ with tab_scout:
                         "total_minutes", "pts_per_90", "total_xgi",
                     ]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
