@@ -60,7 +60,7 @@ selected_positions = st.sidebar.multiselect(
     options=["GKP", "DEF", "MID", "FWD"],
     default=["GKP", "DEF", "MID", "FWD"],
 )
-max_price = st.sidebar.slider("Max Price (£m)", min_value=4.0, max_value=15.5, value=15.5, step=0.5)
+max_price = st.sidebar.slider("Max Price (£m)", min_value=4.0, max_value=20, value=20, step=0.5)
 gw_range = st.sidebar.slider("Gameweek Range", min_value=1, max_value=38, value=(1, 38))
 min_minutes = st.sidebar.slider("Min. Minutes Played", min_value=0, max_value=1500, value=180, step=90)
 
@@ -125,6 +125,6 @@ st.dataframe(
             "pts_per_million", "goals", "total_xg", "total_xgi", "xg_overperf",
         ]
     ],
-    use_container_width=True,
+    width="stretch",
     hide_index=True,
 )
