@@ -3,6 +3,9 @@
 Using the official fantasy premier league api to gather information:
 https://fantasy.premierleague.com/api/bootstrap-static/
 
+
+Start by running 01_bronze/fetch_fpl_bronze.py and running all layers afterward. See the dashboard with added Genie by running 05_agent/app.py
+
 In the Gold Layer, you reshape the cleaned Silver tables into a Star Schema tailored for BI queries, Unity Catalog Metric Views, and Databricks Genie.
 Key Points:
 - **Denormalize Dimensions:** Instead of snowflaking players $\rightarrow$ positions and players $\rightarrow$ teams, flatten position_short, position_name, and current team_name directly into dim_player. This keeps downstream SQL and Metric Views fast and simple.

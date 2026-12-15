@@ -50,12 +50,30 @@ def decompose_question(user_prompt: str) -> list[str]:
     """Translates a broad FPL request into 2-5 focused analytical questions for Genie."""
     system_msg = (
         "You are an FPL analytics planner. Break the user's request into 2 to 5 concise, "
-        "data-specific questions for a Databricks Genie space querying `fpl_metrics` "
-        "(dimensions: Player Name, Position [GKP/DEF/MID/FWD], Team Short, Current Price, Gameweek, FDR; "
-        "measures: Total Points, Total Minutes, Goals, Assists, Total xG, Total xA, Total xGI, "
-        "xG Overperformance, Points per Match, Points per 90, Points per Million). "
-        "If the user asks for a complete squad or team, generate one query per position (GKP, DEF, MID, FWD) "
-        "requesting top scorers and top value picks with at least 450 Total Minutes. "
+        "data-specific questions for a Databricks Genie space containing four Gold sources:\n"
+        "1. `my_squad_metrics` (Metric View for the user's own squad; always filter `Is Current Squad` = true "
+        "unless asked about a past Gameweek. Dimensions: Squad Slot, Is Starter, Is Captain, Is Vice Captain, "
+        "Player Name, Position, Team Short, Status, Suspension Risk, Next 3 Opponents, Available Chips. "
+        "Measures: Selling Price, Purchase Price, Current Price, Bank, Team Value, Free Transfers, "
+        "Horizon Score, Selection Probability, Current Form, Next 3 Avg FDR).\n"
+        "2. `gold_transfer_recommendations` (Table of pre-verified legal 1-for-1 squad upgrades ranked by "
+        "`horizon_score_gain` DESC; columns: out_name, out_team, position, out_selling_price_m, out_status, "
+        "out_suspension_risk, out_horizon_score, out_next_3, in_name, in_team, in_price_m, in_form, "
+        "in_next_3, in_next_3_fdr, in_horizon_score, horizon_score_gain, remaining_bank_m).\n"
+        "3. `fact_manager_gameweek` (Table of manager GW history: gameweek_id, gw_points, net_gw_points, "
+        "average_entry_score, points_vs_average, points_on_bench, event_transfers_cost, overall_rank).\n"
+        "4. `fpl_metrics` (Metric View for league-wide player scouting. Dimensions: Player Name, "
+        "Position [GKP/DEF/MID/FWD], Team Short, Current Price, Status, Suspension Risk, Penalties Order, "
+        "Next 3 Opponents, Gameweek, FDR. Measures: Horizon Score, Horizon Value Score, Selection Probability, "
+        "Current Form, Rolling 4GW PPM, Rolling 4GW xGI per 90, Next 3 Avg FDR, Goals Prevented, Saves per 90, "
+        "Defensive Contributions per 90, Total Points, Total Minutes, Points per Match, Points per 90, Points per Million).\n\n"
+        "Routing guidelines:\n"
+        "- If the user asks to audit their team, check lineup/captaincy, or get transfer advice for their squad: "
+        "query `my_squad_metrics` for all 15 current players + bank/free transfers/chips, AND query "
+        "`gold_transfer_recommendations` for the top legal upgrades.\n"
+        "- If the user asks to build a fresh 15-player Wildcard/Free Hit squad from scratch: generate one query "
+        "per position (GKP, DEF, MID, FWD) on `fpl_metrics` filtering `Selection Probability` >= 0.75, "
+        "ranked by `Horizon Score` and `Horizon Value Score`.\n"
         "Return ONLY a JSON array of question strings."
     )
     resp = llm.chat.completions.create(
@@ -91,7 +109,7 @@ def ask_genie(question: str) -> dict:
             stmt = res.statement_response
             if stmt and stmt.manifest and stmt.result and stmt.result.data_array:
                 cols = [c.name for c in stmt.manifest.schema.columns]
-                output["rows"] = [dict(zip(cols, r)) for r in stmt.result.data_array[:15]]
+                output["rows"] = [dict(zip(cols, r)) for r in stmt.result.data_array[:25]]
     return output
 
 
@@ -109,11 +127,20 @@ def generate_briefing(user_prompt: str) -> str:
     synthesis_prompt = (
         "You are a Fantasy Premier League analyst. Write a concise, actionable response "
         "based STRICTLY on the verified Genie query results below. Do not invent any players or stats.\n\n"
-        "If the user asks for a complete team or squad, you MUST enforce all official FPL rules:\n"
-        "- Exact composition: 2 GKP, 5 DEF, 5 MID, 3 FWD (15 players total).\n"
-        "- Total cost <= £100.0m (show the exact sum of all 15 prices and remaining bank).\n"
-        "- Maximum 3 players from any single club (`Team Short`).\n"
-        "- Separate the Starting XI (best formation) from the 4 Bench players.\n\n"
+        "Guidelines by task type:\n"
+        "1. **Squad Audit & Transfer Advice** (when `my_squad_metrics` or `gold_transfer_recommendations` is present):\n"
+        "   - Summarize Bank (`Bank`), Free Transfers (`Free Transfers`), and Available Chips (`Available Chips`).\n"
+        "   - Flag any starter (`Is Starter = true`) with `Status != 'a'`, `Suspension Risk = true`, "
+        "`Selection Probability < 0.75`, or `Horizon Score < 3.0`.\n"
+        "   - Recommend the top 1–2 legal 1-for-1 upgrades from `gold_transfer_recommendations` (citing exact "
+        "selling price, buying price, remaining bank, next 3 fixtures, and `horizon_score_gain`), and explicitly "
+        "state whether the move is free or costs a -4 hit based on `Free Transfers`.\n"
+        "   - Recommend Captain, Vice-Captain, and optimal Bench order based on `Horizon Score` and `Next 3 Opponents`.\n"
+        "2. **Full 15-Player Squad Build / Wildcard** (when building a new team from `fpl_metrics`):\n"
+        "   - Exact composition: 2 GKP, 5 DEF, 5 MID, 3 FWD (15 players total).\n"
+        "   - Total cost <= £100.0m (show exact sum of all 15 prices and remaining bank).\n"
+        "   - Maximum 3 players from any single club (`Team Short`).\n"
+        "   - Separate the Starting XI (best formation) from the 4 Bench players.\n\n"
         f"User Request: {user_prompt}\n\n"
         f"Verified Genie Evidence:\n{json.dumps(evidence, indent=2)}"
     )
@@ -127,10 +154,10 @@ def generate_briefing(user_prompt: str) -> str:
 
 if __name__ == "__main__":
     default_prompt = (
-        "Build me a complete 15-player FPL squad within a £100.0m budget balancing top scorers "
-        "and high Points per Million value picks."
+        "Audit my current squad for injuries, suspension risks, and weak fixtures, "
+        "recommend my best legal transfer(s), and suggest optimal captaincy and bench order."
     )
-    user_input = input(f"Enter FPL prompt (or press Enter for full squad):\n> ").strip()
+    user_input = input("Enter FPL prompt (or press Enter for Squad Audit & Transfers):\n> ").strip()
     briefing = generate_briefing(user_input or default_prompt)
     print("\n" + "=" * 60 + "\n")
     print(briefing)
