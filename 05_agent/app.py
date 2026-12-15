@@ -364,6 +364,13 @@ with tab_scout:
 # =========================================================
 # TAB 4: AI BRIEFING AGENT (Databricks Genie + Gemini)
 # =========================================================
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_briefing(prompt_text: str) -> str:
+    from briefing_agent import generate_briefing
+    return generate_briefing(prompt_text)
+
+
 with tab_ai:
     st.subheader("🤖 Genie + Gemini FPL Briefing Agent")
     st.caption("Queries your Unity Catalog Metric Views via Databricks Genie and synthesizes an actionable report.")
@@ -371,19 +378,19 @@ with tab_ai:
     preset = st.selectbox(
         "Quick Presets",
         options=[
-            "Audit my current squad for injuries, suspension risks, and weak fixtures, recommend my best legal transfer(s), and suggest optimal captaincy and bench order.",
+            "What should be my starting lineup, captaincy, and bench order for the next gameweek, and are any transfers recommended?",
+            "Audit my current squad for injuries, suspension risks, and weak fixtures, and recommend my best legal transfer(s).",
             "Who are the best budget midfielders and defenders under £6.5m for the next 3 gameweeks?",
-            "Build me a complete 15-player Wildcard FPL squad within a £100.0m budget ranked by Horizon Score.",
         ],
     )
     custom_prompt = st.text_area("Prompt", value=preset, height=90)
 
     if st.button("Generate Grounded Briefing", type="primary"):
         try:
-            from briefing_agent import generate_briefing
-
-            with st.spinner("Decomposing prompt, querying Databricks Genie, and synthesizing with Gemini..."):
-                report = generate_briefing(custom_prompt)
-            st.markdown(report)
+            with st.spinner("Querying Databricks Genie & synthesizing with Gemini..."):
+                st.session_state["last_briefing"] = cached_briefing(custom_prompt.strip())
         except Exception as exc:
             st.error(f"Briefing Agent failed: {exc}")
+
+    if "last_briefing" in st.session_state:
+        st.markdown(st.session_state["last_briefing"])

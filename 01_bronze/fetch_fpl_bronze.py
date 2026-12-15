@@ -2,11 +2,12 @@ import io
 import json
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.service.jobs import NotebookTask, SubmitTask
+from databricks.sdk.service.jobs import NotebookTask, SubmitTask, RunResultState, TaskDependency
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -20,6 +21,8 @@ FPL_BEARER = os.getenv("FPL_BEARER_TOKEN", "").strip()
 PIPELINE_PATH = os.environ["DATABRICKS_PIPELINE_PATH"]
 
 SQUAD_ONLY = "--squad-only" in sys.argv
+
+authenticated: bool = False
 
 # --- 1. General FPL data ---
 print("Reading general information from bootstrap-static...")
@@ -138,6 +141,7 @@ if FPL_COOKIE or FPL_BEARER:
     print("Reading authenticated /my-team/ endpoint...")
     r_team = requests.get(f"{BASE_URL}/my-team/{MANAGER_ID}/", headers=auth_headers, timeout=20)
     if r_team.status_code == 200:
+        authenticated = True
         team_data = r_team.json()
         for p in team_data.get("picks", []):
             my_team_picks_rows.append({
@@ -200,16 +204,80 @@ for name, records in datasets.items():
     w.files.upload(f"{VOLUME_PATH}/{name}.json", payload, overwrite=True)
     print(f"Uploaded {name}.json ({len(records)} Einträge)")
 
-pipeline_path = PIPELINE_PATH
-if pipeline_path:
-    print(f"Triggering Databricks pipeline: {pipeline_path}...", flush=True)
-    run = w.jobs.submit(
-        run_name="fpl_medallion_update",
-        tasks=[
-            SubmitTask(
-                task_key="run_medallion",
-                notebook_task=NotebookTask(notebook_path=pipeline_path),
-            )
-        ],
-    ).result()
-    print(f"Pipeline finished with state: {run.state.result_state}")
+if authenticated:
+    pipeline_path = PIPELINE_PATH
+    project_dir = (
+        pipeline_path.strip()
+        .removesuffix("/run_pipeline")
+        .rstrip("/")
+    )
+
+    if project_dir:
+        print(f"Submitting 3-stage Medallion job from {project_dir}...", flush=True)
+        submission = w.jobs.submit(
+            run_name="fpl_medallion_update",
+            tasks=[
+                SubmitTask(
+                    task_key="01_bronze",
+                    notebook_task=NotebookTask(
+                        notebook_path=f"{project_dir}/01_bronze/01_bronze"
+                    ),
+                ),
+                SubmitTask(
+                    task_key="02_silver",
+                    depends_on=[TaskDependency(task_key="01_bronze")],
+                    notebook_task=NotebookTask(
+                        notebook_path=f"{project_dir}/02_silver/02_silver"
+                    ),
+                ),
+                SubmitTask(
+                    task_key="03_gold",
+                    depends_on=[TaskDependency(task_key="02_silver")],
+                    notebook_task=NotebookTask(
+                        notebook_path=f"{project_dir}/03_gold/03_gold_fpl"
+                    ),
+                ),
+            ],
+        )
+        run_id = submission.run_id
+        run_meta = w.jobs.get_run(run_id)
+        print(f"Track live progress: {run_meta.run_page_url}\n", flush=True)
+
+        task_states: dict[str, str] = {}
+        task_start_times: dict[str, float] = {}
+        pipeline_start = time.time()
+
+        while True:
+            run = w.jobs.get_run(run_id)
+            for task in run.tasks or []:
+                key = task.task_key
+                lc = task.state.life_cycle_state.value if (task.state and task.state.life_cycle_state) else "PENDING"
+                res = task.state.result_state.value if (task.state and task.state.result_state) else None
+
+                if task_states.get(key) != lc:
+                    task_states[key] = lc
+                    if lc == "RUNNING":
+                        task_start_times[key] = time.time()
+                        print(f"[{key}] Starting...", flush=True)
+                    elif lc == "TERMINATED":
+                        elapsed = round(time.time() - task_start_times.get(key, pipeline_start), 1)
+                        print(f"[{key}] Done -> {res} ({elapsed}s)", flush=True)
+                        if res and res != "SUCCESS" and task.run_id:
+                            out = w.jobs.get_run_output(run_id=task.run_id)
+                            if out.error:
+                                print(f"[{key}] Error: {out.error}", flush=True)
+                    elif lc in ("SKIPPED", "INTERNAL_ERROR"):
+                        print(f"[{key}] {lc} ({res})", flush=True)
+
+            overall_lc = run.state.life_cycle_state.value if (run.state and run.state.life_cycle_state) else ""
+            if overall_lc in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
+                overall_res = run.state.result_state.value if (run.state and run.state.result_state) else overall_lc
+                total_elapsed = round(time.time() - pipeline_start, 1)
+                print(f"\nPipeline finished: {overall_res} in {total_elapsed}s", flush=True)
+                if overall_res != "SUCCESS":
+                    raise RuntimeError(f"Databricks pipeline failed: {run.state.state_message}")
+                break
+
+            time.sleep(3)
+else:
+     print("Warning: Could not authenticate properly, please update cookies")
