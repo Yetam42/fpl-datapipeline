@@ -10,8 +10,6 @@ It ingests public and authenticated FPL API endpoints into a three-layer **Medal
 
 ## Dashboard Preview
 
-## Dashboard Preview
-
 | My Squad Audit | Transfer Planner |
 | :---: | :---: |
 | ![My Squad Audit](docs/squad_audit.png) | ![Transfer Planner](docs/transfer_planner.png) |
