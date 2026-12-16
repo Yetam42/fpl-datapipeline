@@ -136,6 +136,7 @@ On the first run of `fetch_fpl_bronze.py`, a Chromium window opens `fantasy.prem
 - [x] Authenticated connection to current 15-man squad, selling prices, bank, and free transfers (`my_squad_metrics`)
 - [x] Legal 1-for-1 transfer recommendation engine (`gold_transfer_recommendations`) & Genie + Gemini AI Briefing Agent
 - [ ] Build a lightweight **Android companion app** to trigger data refreshes (`--squad-only` / full refresh) directly from mobile
+- [ ] Extend Android App with WebView to make actual transfers
 - [ ] Multi-transfer (`2-for-2`) package optimizer for banked free transfers
 - [ ] Chip timing advisor (`Bench Boost`, `Triple Captain`, `Free Hit`, `Wildcard`) around Double/Blank Gameweeks
 - [ ] Scheduled automated weekly refresh via cron / GitHub Actions / Databricks Workflows
