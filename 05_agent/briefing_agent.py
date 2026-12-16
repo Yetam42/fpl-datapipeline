@@ -5,17 +5,34 @@ import os
 from pathlib import Path
 import random
 import sys
+import threading
 import time
 from databricks.sdk import WorkspaceClient
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, APITimeoutError, BadRequestError, OpenAI
 
+LOG_FORMAT = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
+
+
+class ListLogHandler(logging.Handler):
+    """Thread-safe log handler that collects formatted lines for UI display."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[str] = []
+        self._lock = threading.Lock()
+        self.setFormatter(LOG_FORMAT)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        line = self.format(record)
+        with self._lock:
+            self.records.append(line)
+
+
 logger = logging.getLogger("fpl_briefing_agent")
 if not logger.handlers:
     handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
-    )
+    handler.setFormatter(LOG_FORMAT)
     logger.addHandler(handler)
 logger.setLevel(logging.INFO)
 logger.propagate = False
@@ -37,6 +54,7 @@ llm = OpenAI(
 )
 
 _DEAD_MODELS: set[str] = set()
+_NO_REASONING_MODELS: set[str] = set()
 
 
 def resolve_models(client: OpenAI) -> list[str]:
@@ -74,7 +92,6 @@ def resolve_models(client: OpenAI) -> list[str]:
         reverse=True,
     )
 
-    # Interleave Flash and Flash-Lite so a fast, high-quota Lite model is always #2
     for idx in range(max(len(stable_flash), len(flash_lite))):
         if idx < len(stable_flash) and stable_flash[idx] not in ordered:
             ordered.append(stable_flash[idx])
@@ -99,18 +116,19 @@ def call_gemini_with_fallback(
     temperature: float = 0.2,
     stage: str = "llm",
 ) -> str:
-    """Calls Gemini with minimal reasoning latency, exponential backoff, and model fallback."""
+    """Calls Gemini with optional minimal reasoning hint, backoff, and model fallback."""
     retryable_codes = {429, 500, 502, 503, 504}
     last_error: Exception | None = None
     active_models = [m for m in LLM_MODELS if m not in _DEAD_MODELS] or LLM_MODELS
 
     for model_idx, model_name in enumerate(active_models, start=1):
-        use_reasoning_hint = True
-        for attempt in range(1, 3):
+        use_reasoning_hint = model_name not in _NO_REASONING_MODELS
+        attempt = 1
+        while attempt <= 2:
             t0 = time.perf_counter()
             logger.info(
-                "[%s] Calling '%s' (model %d/%d, attempt %d/2)...",
-                stage, model_name, model_idx, len(active_models), attempt,
+                "[%s] Calling '%s' (model %d/%d, attempt %d/2, reasoning_hint=%s)...",
+                stage, model_name, model_idx, len(active_models), attempt, use_reasoning_hint,
             )
             try:
                 kwargs: dict = {
@@ -129,11 +147,18 @@ def call_gemini_with_fallback(
                 )
                 return content
             except BadRequestError as exc:
-                if use_reasoning_hint and "reasoning" in str(exc).lower():
-                    logger.info("[%s] '%s' does not accept reasoning_effort; retrying standard...", stage, model_name)
+                last_error = exc
+                logger.warning(
+                    "[%s] HTTP 400 from '%s' (reasoning_hint=%s): %s",
+                    stage, model_name, use_reasoning_hint, exc,
+                )
+                if use_reasoning_hint:
+                    _NO_REASONING_MODELS.add(model_name)
                     use_reasoning_hint = False
+                    logger.info("[%s] Retrying '%s' without reasoning_effort...", stage, model_name)
                     continue
-                raise
+                logger.warning("[%s] Skipping '%s' due to HTTP 400; switching model...", stage, model_name)
+                break
             except (APITimeoutError, APIConnectionError) as exc:
                 last_error = exc
                 logger.warning(
@@ -151,6 +176,10 @@ def call_gemini_with_fallback(
                     logger.warning("[%s] '%s' rate-limited (HTTP 429); switching model immediately...", stage, model_name)
                     break
                 if exc.status_code not in retryable_codes:
+                    logger.error(
+                        "[%s] Non-retryable HTTP %s from '%s': %s",
+                        stage, exc.status_code, model_name, exc,
+                    )
                     raise
                 wait_s = (1.5 * attempt) + random.uniform(0.1, 0.5)
                 logger.warning(
@@ -158,6 +187,7 @@ def call_gemini_with_fallback(
                     stage, exc.status_code, model_name, attempt, wait_s,
                 )
                 time.sleep(wait_s)
+                attempt += 1
 
     raise RuntimeError(f"All Gemini fallback models overloaded or unavailable: {last_error}")
 
@@ -260,50 +290,60 @@ def ask_genie(question: str, idx: int = 1, total: int = 1) -> dict:
     return output
 
 
-def generate_briefing(user_prompt: str) -> str:
-    """End-to-end briefing pipeline: Route/Decompose -> Parallel Genie -> Synthesize report."""
+def generate_briefing_with_logs(user_prompt: str) -> tuple[str, list[str]]:
+    """Runs the briefing pipeline and returns (markdown_report, captured_log_lines)."""
+    capture = ListLogHandler()
+    logger.addHandler(capture)
     pipeline_t0 = time.perf_counter()
-    logger.info("=== Starting FPL Briefing Pipeline ===")
-
-    sub_questions = decompose_question(user_prompt)
-
-    with ThreadPoolExecutor(max_workers=min(len(sub_questions), 4)) as ex:
-        futures = [
-            ex.submit(ask_genie, q, i, len(sub_questions))
-            for i, q in enumerate(sub_questions, 1)
-        ]
-        evidence = [f.result() for f in futures]
-
-    synthesis_prompt = (
-        "You are a Fantasy Premier League analyst. Write a concise, actionable response "
-        "based STRICTLY on the verified Genie query results below. Do not invent any players or stats.\n\n"
-        "Guidelines by task type:\n"
-        "1. **Starting Lineup, Squad Audit & Transfer Advice** (when `my_squad_metrics` or `gold_transfer_recommendations` is present):\n"
-        "   - Recommend the optimal Starting XI (valid FPL formation: 1 GKP, 3-5 DEF, 2-5 MID, 1-3 FWD) and ordered Bench (GKP + 3 outfield) ranked by `Horizon Score` and `Selection Probability`.\n"
-        "   - Recommend Captain and Vice-Captain.\n"
-        "   - Summarize Bank (`Bank`), Free Transfers (`Free Transfers`), and Available Chips (`Available Chips`), and flag any starter with `Status != 'a'`, `Suspension Risk = true`, `Selection Probability < 0.75`, or `Horizon Score < 3.0`.\n"
-        "   - Recommend the top 1–2 legal 1-for-1 upgrades from `gold_transfer_recommendations`, stating whether the move is free or costs a -4 hit based on `Free Transfers`.\n"
-        "2. **Full 15-Player Squad Build / Wildcard** (when building a new team from `fpl_metrics`):\n"
-        "   - Exact composition: 2 GKP, 5 DEF, 5 MID, 3 FWD (15 players total), total cost <= £100.0m, max 3 per club (`Team Short`).\n\n"
-        f"User Request: {user_prompt}\n\n"
-        f"Verified Genie Evidence:\n{json.dumps(evidence, separators=(',', ':'))}"
-    )
     try:
-        report = call_gemini_with_fallback(
-            messages=[{"role": "user", "content": synthesis_prompt}],
-            temperature=0.2,
-            stage="synthesis",
+        logger.info("=== Starting FPL Briefing Pipeline ===")
+        sub_questions = decompose_question(user_prompt)
+
+        with ThreadPoolExecutor(max_workers=min(len(sub_questions), 4)) as ex:
+            futures = [
+                ex.submit(ask_genie, q, i, len(sub_questions))
+                for i, q in enumerate(sub_questions, 1)
+            ]
+            evidence = [f.result() for f in futures]
+
+        synthesis_prompt = (
+            "You are a Fantasy Premier League analyst. Write a concise, actionable response "
+            "based STRICTLY on the verified Genie query results below. Do not invent any players or stats.\n\n"
+            "Guidelines by task type:\n"
+            "1. **Starting Lineup, Squad Audit & Transfer Advice** (when `my_squad_metrics` or `gold_transfer_recommendations` is present):\n"
+            "   - Recommend the optimal Starting XI (valid FPL formation: 1 GKP, 3-5 DEF, 2-5 MID, 1-3 FWD) and ordered Bench (GKP + 3 outfield) ranked by `Horizon Score` and `Selection Probability`.\n"
+            "   - Recommend Captain and Vice-Captain.\n"
+            "   - Summarize Bank (`Bank`), Free Transfers (`Free Transfers`), and Available Chips (`Available Chips`), and flag any starter with `Status != 'a'`, `Suspension Risk = true`, `Selection Probability < 0.75`, or `Horizon Score < 3.0`.\n"
+            "   - Recommend the top 1–2 legal 1-for-1 upgrades from `gold_transfer_recommendations`, stating whether the move is free or costs a -4 hit based on `Free Transfers`.\n"
+            "2. **Full 15-Player Squad Build / Wildcard** (when building a new team from `fpl_metrics`):\n"
+            "   - Exact composition: 2 GKP, 5 DEF, 5 MID, 3 FWD (15 players total), total cost <= £100.0m, max 3 per club (`Team Short`).\n\n"
+            f"User Request: {user_prompt}\n\n"
+            f"Verified Genie Evidence:\n{json.dumps(evidence, separators=(',', ':'))}"
         )
-        logger.info("=== Pipeline completed in %.2fs ===", time.perf_counter() - pipeline_t0)
-        return report or "No briefing returned."
-    except RuntimeError as exc:
-        logger.error("Synthesis failed; returning raw Genie evidence fallback: %s", exc)
-        fallback_sections = [
-            f"> ⚠️ Gemini synthesis temporarily overloaded ({exc}). Showing verified Databricks Genie query results:\n"
-        ]
-        for item in evidence:
-            fallback_sections.append(f"**{item['question']}**\n```json\n{json.dumps(item['rows'], indent=2)}\n```")
-        return "\n\n".join(fallback_sections)
+        try:
+            report = call_gemini_with_fallback(
+                messages=[{"role": "user", "content": synthesis_prompt}],
+                temperature=0.2,
+                stage="synthesis",
+            )
+            logger.info("=== Pipeline completed in %.2fs ===", time.perf_counter() - pipeline_t0)
+            return report or "No briefing returned.", list(capture.records)
+        except RuntimeError as exc:
+            logger.error("Synthesis failed; returning raw Genie evidence fallback: %s", exc)
+            fallback_sections = [
+                f"> ⚠️ Gemini synthesis temporarily overloaded ({exc}). Showing verified Databricks Genie query results:\n"
+            ]
+            for item in evidence:
+                fallback_sections.append(f"**{item['question']}**\n```json\n{json.dumps(item['rows'], indent=2)}\n```")
+            return "\n\n".join(fallback_sections), list(capture.records)
+    finally:
+        logger.removeHandler(capture)
+
+
+def generate_briefing(user_prompt: str) -> str:
+    """CLI-compatible wrapper returning only the markdown report."""
+    report, _ = generate_briefing_with_logs(user_prompt)
+    return report
 
 
 if __name__ == "__main__":

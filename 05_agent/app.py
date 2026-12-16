@@ -365,10 +365,11 @@ with tab_scout:
 # TAB 4: AI BRIEFING AGENT (Databricks Genie + Gemini)
 # =========================================================
 
+from briefing_agent import ListLogHandler, generate_briefing_with_logs, logger
+
 @st.cache_data(ttl=300, show_spinner=False)
-def cached_briefing(prompt_text: str) -> str:
-    from briefing_agent import generate_briefing
-    return generate_briefing(prompt_text)
+def cached_briefing(prompt_text: str) -> tuple[str, list[str]]:
+    return generate_briefing_with_logs(prompt_text)
 
 
 with tab_ai:
@@ -386,11 +387,27 @@ with tab_ai:
     custom_prompt = st.text_area("Prompt", value=preset, height=90)
 
     if st.button("Generate Grounded Briefing", type="primary"):
+        ui_capture = ListLogHandler()
+        logger.addHandler(ui_capture)
         try:
             with st.spinner("Querying Databricks Genie & synthesizing with Gemini..."):
-                st.session_state["last_briefing"] = cached_briefing(custom_prompt.strip())
+                report, logs = cached_briefing(custom_prompt.strip())
+            st.session_state["last_briefing"] = report
+            st.session_state["last_briefing_logs"] = logs
+            st.session_state.pop("last_briefing_error", None)
         except Exception as exc:
-            st.error(f"Briefing Agent failed: {exc}")
+            st.session_state.pop("last_briefing", None)
+            st.session_state["last_briefing_logs"] = list(ui_capture.records)
+            st.session_state["last_briefing_error"] = str(exc)
+        finally:
+            logger.removeHandler(ui_capture)
+
+    if "last_briefing_error" in st.session_state:
+        st.error(f"Briefing Agent failed: {st.session_state['last_briefing_error']}")
 
     if "last_briefing" in st.session_state:
         st.markdown(st.session_state["last_briefing"])
+
+    if st.session_state.get("last_briefing_logs"):
+        with st.expander("📋 Execution Logs", expanded="last_briefing_error" in st.session_state):
+            st.code("\n".join(st.session_state["last_briefing_logs"]), language="text")
