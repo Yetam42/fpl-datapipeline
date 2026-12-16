@@ -1,40 +1,155 @@
-# fpl-datapipeline
+# FPL Analytics & AI Briefing Pipeline
 
-Using the official fantasy premier league api to gather information:
-https://fantasy.premierleague.com/api/bootstrap-static/
+> **Status:** `v1` is functional and actively **Work in Progress (WIP)**.
 
+End-to-end **Fantasy Premier League (FPL)** data engineering, scouting, and AI decision-support pipeline built on **Databricks Unity Catalog**, **Databricks Genie**, **Gemini**, and **Streamlit**.
 
-Start by running 01_bronze/fetch_fpl_bronze.py and running all layers afterward. See the dashboard with added Genie by running 05_agent/app.py
-
-In the Gold Layer, you reshape the cleaned Silver tables into a Star Schema tailored for BI queries, Unity Catalog Metric Views, and Databricks Genie.
-Key Points:
-- **Denormalize Dimensions:** Instead of snowflaking players $\rightarrow$ positions and players $\rightarrow$ teams, flatten position_short, position_name, and current team_name directly into dim_player. This keeps downstream SQL and Metric Views fast and simple.
-- **Define the Fact Grain:** fact_player_performance has the exact grain one player per fixture (player_id, fixture_id), preserving double gameweeks accurately.
-- **Enrich Fact Context:** Join fixture difficulty (fdr) from fixtures based on whether the player played at home (was_home) or away.
-Target Tables in fpl_analytics.03_gold
-- **Dimensions** dim_player, dim_team, dim_gameweek, dim_fixture
-- **Fact Table:** fact_player_performance
-
-
-# TODO
-- add likelihood of selection into analysis
-- gather position specific data (f.e. goalkeeper : goals prevented
-- yellow and red cards count?
-- add connection to my current team
-  - Check perfomance of current team
-  - Add query for possible improvements
- 
-# Example Results
-
-## Current team proposal
-
-============================================================
-
-Here is an optimized 15-player FPL squad that balances top-scoring heavy hitters with the highest Points per Million (PPM) value options, adhering strictly to official FPL rules and budget limits.
+It ingests public and authenticated FPL API endpoints into a three-layer **Medallion Architecture (`Bronze → Silver → Gold`)**, computes position-specific **Horizon Scores** and legal 1-for-1 transfer upgrades, exposes semantic **Unity Catalog Metric Views**, and serves a 4-tab Streamlit dashboard with a grounded Genie + Gemini briefing agent.
 
 ---
 
-### **Starting XI (Formation: 3-4-3)**
+## Dashboard Preview
+
+## Dashboard Preview
+
+| My Squad Audit | Transfer Planner |
+| :---: | :---: |
+| ![My Squad Audit](docs/squad_audit.png) | ![Transfer Planner](docs/transfer_planner.png) |
+| **Global Player Scouting** | **AI Briefing Agent** |
+| ![Global Player Scouting](docs/global_scouting.png) | ![AI Briefing Agent](docs/ai_briefing_agent.png) |
+
+---
+
+## Architecture Overview
+
+1. **Ingestion (`01_bronze/fetch_fpl_bronze.py` & `fpl_auth.py`)**
+   - Pulls public FPL endpoints (`/bootstrap-static/`, `/fixtures/`, `/element-summary/{id}/`, `/entry/{id}/...`) alongside authenticated endpoints (`/my-team/{id}/`, `/entry/{id}/transfers-latest/`).
+   - Uses a persistent Playwright browser profile (`fpl_auth.py`) to refresh short-lived `X-API-Authorization` Bearer tokens headlessly.
+   - Uploads raw JSON snapshots to a Unity Catalog Volume (`/Volumes/fpl_analytics/01_bronze/raw_files`) and triggers a 3-stage Databricks Jobs DAG (`01_bronze → 02_silver → 03_gold`) with real-time CLI progress polling.
+2. **Bronze Layer (`fpl_analytics.01_bronze`)**
+   - Stores raw API payloads as Delta tables with ingestion timestamps (`_ingested_at`) and fallback schemas for empty pre-deadline tables.
+3. **Silver Layer (`fpl_analytics.02_silver`)**
+   - Cleans data types, standardizes costs (`£m`), computes injury/availability probabilities (`p_play`), flags yellow-card suspension risks (`is_suspension_risk`), and validates 15-man squad constraints.
+4. **Gold Layer (`fpl_analytics.03_gold`)**
+   - Reshapes Silver tables into a denormalized **Star Schema** tailored for BI queries, Metric Views, and Databricks Genie:
+     - **Denormalized Dimensions:** Flattens `position_short`, `position_name`, and `team_name` directly into `dim_player` instead of snowflaking, keeping downstream SQL fast and simple.
+     - **Exact Fact Grain:** `fact_player_performance` uses the grain `(player_id, fixture_id)` to preserve Double Gameweeks accurately, enriched with fixture difficulty (`fdr`) based on `was_home`.
+     - **Core Tables:** `dim_player`, `dim_team`, `dim_gameweek`, `dim_fixture`, `fact_player_performance`, `fact_my_squad`, `dim_my_team_status`, `fact_manager_gameweek`, and `gold_transfer_recommendations`.
+5. **Semantic Layer & AI Agent (`03_semantic_layer.ipynb` & `05_agent/`)**
+   - Defines Unity Catalog Metric Views (`fpl_metrics` and `my_squad_metrics`) queried by **Databricks Genie**.
+   - `briefing_agent.py` routes questions, executes parallel Genie SQL queries, and synthesizes grounded lineup, captaincy, and transfer recommendations via Gemini with automatic model fallback.
+
+---
+
+## Project Structure
+
+```text
+fpl-datapipeline/
+├── 01_bronze/
+│   ├── 01_bronze.ipynb          # Volume JSON -> Bronze Delta tables
+│   ├── fetch_fpl_bronze.py      # API ingestion + Databricks DAG trigger
+│   └── fpl_auth.py              # Playwright headless Bearer token capture
+├── 02_silver/
+│   └── 02_silver.ipynb          # Cleaning, typing, suspension & squad validation
+├── 03_gold/
+│   ├── 03_gold_fpl.ipynb        # Star Schema, Horizon Score & legal transfer engine
+│   └── 03_semantic_layer.ipynb  # Unity Catalog Metric Views (fpl_metrics, my_squad_metrics)
+├── 05_agent/
+│   ├── app.py                   # 4-tab Streamlit dashboard (Audit, Transfers, Scouting, AI)
+│   ├── briefing_agent.py        # Genie + Gemini grounded briefing pipeline
+│   └── test_gold_and_genie.py   # End-to-end Gold & Genie verification checks
+├── docs/                        # Dashboard screenshots
+├── run_pipeline.ipynb           # Manual UI orchestrator notebook
+└── README.md
+```
+
+---
+
+## Horizon Score & Transfer Engine
+
+`dim_player` computes a position-specific **Horizon Score** over the next 3 Gameweeks:
+
+- **Sample-Size & Playing-Time Guards:** Rolling 4-GW per-90 metrics apply 180-minute Bayesian shrinkage to prevent 15-minute cameos from inflating rates, scaled by `nailedness_mult` (75% recent 4-GW minutes, 25% season minutes), `p_play`, and `is_suspension_risk`.
+- **Position-Specific Weighting:**
+  - **FWD:** Form, shrunk `xG/90` & `xA/90`, `Threat/90`, `BPS/90`, penalty order, and opponent `xGC`.
+  - **MID:** Form, shrunk `xGI/90`, `Creativity/90`, `defensive_contribution_per_90`, `BPS/90`, penalty order, and a 75%/25% attacking/defensive fixture blend.
+  - **DEF:** Form, own-team clean-sheet solidity (`team_rolling_xg_against`), `defensive_contribution_per_90`, attacking `xGI/90`, `BPS/90`, and a 70%/30% defensive/attacking fixture blend.
+  - **GKP:** Form, own-team defensive solidity, `saves_per_90`, `goals_prevented`, `BPS/90`, and opponent `xG`.
+
+---
+
+## Setup & Usage
+
+### 1. Environment Variables
+Create a `.env` file in the repository root:
+
+```env
+# FPL Manager ID (from your FPL Points/Team URL)
+FPL_MANAGER_ID=11422561
+
+# Databricks Connection
+DATABRICKS_HOST=https://<your-workspace>.cloud.databricks.com
+DATABRICKS_TOKEN=dapi...
+DATABRICKS_WAREHOUSE_ID=<sql-warehouse-id>
+DATABRICKS_PROJECT_DIR=/Workspace/Users/<your-email>/fpl-datapipeline
+
+# Databricks Genie & Gemini
+GENIE_SPACE_ID=<genie-space-id>
+GEMINI_API_KEY=AIza...
+```
+
+### 2. Dependencies & Browser Auth
+
+```bash
+pip install databricks-sdk requests python-dotenv playwright streamlit openai pandas
+playwright install chromium
+```
+
+On the first run of `fetch_fpl_bronze.py`, a Chromium window opens `fantasy.premierleague.com/my-team` once to store your SSO session in `.fpl_browser_profile/`. Subsequent runs capture fresh Bearer tokens headlessly.
+
+### 3. Running the Pipeline & App
+
+- **Full Weekly Refresh (after Gameweek matches finish):**
+  ```bash
+  python 01_bronze/fetch_fpl_bronze.py
+  ```
+- **Fast Mid-Week Squad Refresh (updates prices, injuries, and your 15-man squad in seconds):**
+  ```bash
+  python 01_bronze/fetch_fpl_bronze.py --squad-only
+  ```
+- **Semantic Layer:** Run `03_gold/03_semantic_layer.ipynb` in Databricks whenever metric definitions in `fpl_metrics` or `my_squad_metrics` change.
+- **Launch the Streamlit Dashboard & AI Agent:**
+  ```bash
+  streamlit run 05_agent/app.py
+  ```
+  - **Tab 1 — My Squad Audit:** Live 15-man squad, bank, free transfers, active chips, and injury/suspension flags.
+  - **Tab 2 — Transfer Planner:** Legal 1-for-1 upgrades filtered by selling budget, 3-players-per-club limits, and nailedness (`nailedness_mult >= 0.70`).
+  - **Tab 3 — Global Player Scouting:** Position-filtered scouting table ranked by Horizon Score and Horizon Value Score.
+  - **Tab 4 — AI Briefing Agent:** Queries Unity Catalog Metric Views via Databricks Genie + Gemini using quick presets or custom prompts to synthesize grounded squad audits, risk flags, and transfer recommendations.
+---
+
+## Feature Status & Roadmap
+
+- [x] Likelihood of selection & minutes reliability (`p_play`, `nailedness_mult`)
+- [x] Position-specific metrics (`goals_prevented`, `saves_per_90`, `defensive_contribution_per_90`, `penalties_order`)
+- [x] Yellow/red card tracking and suspension risk flags (`yellow_cards`, `red_cards`, `is_suspension_risk`)
+- [x] Authenticated connection to current 15-man squad, selling prices, bank, and free transfers (`my_squad_metrics`)
+- [x] Legal 1-for-1 transfer recommendation engine (`gold_transfer_recommendations`) & Genie + Gemini AI Briefing Agent
+- [ ] Build a lightweight **Android companion app** to trigger data refreshes (`--squad-only` / full refresh) directly from mobile
+- [ ] Multi-transfer (`2-for-2`) package optimizer for banked free transfers
+- [ ] Chip timing advisor (`Bench Boost`, `Triple Captain`, `Free Hit`, `Wildcard`) around Double/Blank Gameweeks
+- [ ] Scheduled automated weekly refresh via cron / GitHub Actions / Databricks Workflows
+
+---
+
+## Example AI Briefings
+
+<details>
+<summary><strong>1. Optimized 15-Player Squad Proposal</strong></summary>
+
+Here is an optimized 15-player FPL squad that balances top-scoring heavy hitters with the highest Points per Million (PPM) value options, adhering strictly to official FPL rules and budget limits.
+
+#### Starting XI (Formation: 3-4-3)
 
 | Pos | Player | Team | Price | Total Points | PPM |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -46,13 +161,11 @@ Here is an optimized 15-player FPL squad that balances top-scoring heavy hitters
 | **MID** | **Tavernier** | BOU | £6.9m | 81 | 11.74 |
 | **MID** | **Barnes** | NEW | £6.5m | 80 | 12.31 |
 | **MID** | **Ødegaard** | ARS | £6.6m | 75 | 11.36 |
-| **FWD** | **Haaland** (C) | MCI | £15.8m | 101 | 6.39 |
+| **FWD** | **Haaland (C)** | MCI | £15.8m | 101 | 6.39 |
 | **FWD** | **N.Jackson** | AVL | £7.1m | 81 | 11.41 |
 | **FWD** | **Evanilson** | BOU | £6.7m | 80 | 11.94 |
 
----
-
-### **Bench (4 Players)**
+#### Bench (4 Players)
 
 | Order | Pos | Player | Team | Price | Total Points | PPM |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -61,78 +174,34 @@ Here is an optimized 15-player FPL squad that balances top-scoring heavy hitters
 | **Sub 2** | MID | **Rudoni** | COV | £5.1m | 71 | 13.92 |
 | **Sub 3** | DEF | **Ajayi** | HUL | £4.2m | 70 | 16.67 |
 
----
-
-### **Squad Verification & Budget Breakdown**
-
+#### Squad Verification & Budget Breakdown
 - **Goalkeepers (2):** £4.7m + £4.5m = **£9.2m**
 - **Defenders (5):** £5.7m + £5.5m + £5.3m + £4.9m + £4.2m = **£25.6m**
 - **Midfielders (5):** £6.3m + £6.9m + £6.5m + £6.6m + £5.1m = **£31.4m**
 - **Forwards (3):** £15.8m + £7.1m + £6.7m = **£29.6m**
-- **Total Squad Cost:** **£95.8m**
-- **Remaining Bank:** **£4.2m** (well within the £100.0m limit)
+- **Total Squad Cost:** **£95.8m** | **Remaining Bank:** **£4.2m**
+- **Club Representation (Max 3 Per Club Checked):** BHA (3), HUL (2), LEE (2), BOU (2), ARS (1), AVL (1), COV (1), MCI (1), NEW (1), TOT (1)
 
-### **Club Representation (Max 3 Rules Checked)**
-- **BHA (3):** De Cuyper, Vuskovic, Groß
-- **HUL (2):** Tzolakis, Ajayi
-- **LEE (2):** Muharemović, Bogle
-- **BOU (2):** Tavernier, Evanilson
-- **ARS (1):** Ødegaard
-- **AVL (1):** N.Jackson
-- **COV (1):** Rudoni
-- **MCI (1):** Haaland
-- **NEW (1):** Barnes
-- **TOT (1):** Kinsky
+</details>
 
----
+<details>
+<summary><strong>2. Midfielders Under £8.0m Transfer Briefing</strong></summary>
 
-### **Key Squad Highlights**
-1. **Premium Firepower:** Features **Haaland** (101 pts), the overall top scorer in the data.
-2. **Elite Value Defense:** **Ajayi** (16.67 PPM), **Vuskovic** (16.18 PPM), and **De Cuyper** (15.96 PPM) provide top-tier defensive returns at modest price tags.
-3. **Goalkeeper Efficiency:** **Tzolakis** leads all goalkeepers in both Total Points (84) and Points per Million (17.87) at just £4.7m.
+#### Top Transfer Targets
+1. **Pascal Groß (BHA) – £6.3m**
+   - **xGI:** 8.15 | **Pts/90:** 6.23 | **Minutes:** 1,330 | **FDR:** 3.00
+   - **Verdict:** Ranks 3rd for total xGI among sub-£8.0m midfielders while maintaining 6.23 Pts/90 over heavy minutes.
+2. **Manzambi (AVL) – £6.3m**
+   - **Total Points:** 64 | **Pts/90:** 7.25 | **PPM:** 10.16 | **FDR:** 2.25
+   - **Verdict:** Combines high scoring with Aston Villa's league-best upcoming fixture run (2.25 FDR) and sustainable +0.33 xG delta.
+3. **Bryan Mbeumo (MUN) – £7.6m**
+   - **xGI:** 8.90 | **Pts/90:** 4.62 | **Minutes:** 1,168 | **FDR:** 2.50
+   - **Verdict:** Leads all sub-£8.0m midfielders in total xGI (8.90) ahead of an attractive 2.50 FDR schedule.
+4. **Marcus Tavernier (BOU) – £6.9m**
+   - **xGI:** 7.67 | **Pts/90:** 6.11 | **Minutes:** 1,194
+   - **Verdict:** One of only two regular starters (alongside Groß) in the £6.0m–£7.0m bracket exceeding 7.50 xGI and 6.00 Pts/90 over 1,000+ minutes.
 
-## Best midfielder under 8 pounds
-
-
-### **FPL Transfer Briefing: Midfielders Under £8.0m**
-
-Based on underlying expected goal involvement (xGI), points per 90 (Pts/90), and upcoming fixture difficulty (FDR), here are the standout midfield targets under £8.0m.
-
----
-
-### **Top Transfer Targets**
-
-#### **1. Pascal Groß (BHA) – £6.3m**
-* **The Complete Package (Value & Underlying Threat)**
-  * **xGI:** 8.15 | **Pts/90:** 6.23 | **Minutes:** 1,330 | **FDR:** 3.00
-  * **Verdict:** Groß offers elite underlying numbers paired with heavy minutes. Ranking 3rd for total xGI among sub-£8.0m midfielders while maintaining an exceptional 6.23 Pts/90 makes him one of the most reliable medium-priced assets.
-
-#### **2. Manzambi (AVL) – £6.3m**
-* **Form Pick with the Best Fixtures**
-  * **Total Points:** 64 | **Pts/90:** 7.25 | **Points per Million (PPM):** 10.16 | **FDR:** 2.25
-  * **Verdict:** Manzambi combines high scoring with Aston Villa's league-best upcoming fixture run (average FDR of 2.25). An xG overperformance of just +0.33 suggests his production is sustainable rather than lucky.
-
-#### **3. Bryan Mbeumo (MUN) – £7.6m**
-* **Underlying Stats Leader**
-  * **xGI:** 8.90 | **Pts/90:** 4.62 | **Minutes:** 1,168 | **FDR:** 2.50
-  * **Verdict:** Mbeumo leads all midfielders under £8.0m in total xGI (8.90) and benefits from an attractive upcoming schedule (2.50 FDR). He remains a prime candidate for returns as his underlying threat converts.
-
-#### **4. Marcus Tavernier (BOU) – £6.9m**
-* **High-Ceiling Mid-Price Differential**
-  * **xGI:** 7.67 | **Pts/90:** 6.11 | **Minutes:** 1,194
-  * **Verdict:** One of only two regular starters (alongside Groß) in the £6.0m–£7.0m bracket exceeding both 7.50 xGI and 6.00 Pts/90 over 1,000+ minutes.
-
----
-
-### **High-Efficiency Budget Enablers**
-
-* **Alysson (AVL – £5.0m):** 58 points, 8.83 Pts/90, and a league-leading 11.60 PPM. Note: carries a significant +4.31 xG overperformance, indicating some regression is likely.
-* **Cherki (MCI – £7.5m):** 57 points, 8.51 Pts/90, and 7.60 PPM, though holding a +2.96 xG overperformance.
-* **Harvey Barnes (NEW – £6.5m):** 6.42 xGI, 5.45 Pts/90, 1,321 minutes, and favorable upcoming fixtures (2.50 FDR).
-
----
-
-### **Key Data Comparison (Established Starters, 1,000+ Mins)**
+#### Established Starters Comparison (1,000+ Mins)
 
 | Player | Club | Price | Total xGI | Pts/90 | Total Mins | Avg FDR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -144,6 +213,4 @@ Based on underlying expected goal involvement (xGI), points per 90 (Pts/90), and
 | **Wirtz** | LIV | £8.0m | 7.01 | 6.00 | 1,231 | 3.00 |
 | **Barnes** | NEW | £6.5m | 6.42 | 5.45 | 1,321 | 2.50 |
 
-### **Actionable Advice**
-* **Top Transfer In:** **Groß (£6.3m)** for baseline underlying strength, or **Manzambi (£6.3m)** to target Aston Villa’s 2.25 FDR fixture run.
-* **Hold/Monitor:** **Mbeumo (£7.6m)** and **Barnes (£6.5m)** both have favorable fixture runs (2.50 FDR) to unlock their high baseline minutes and xGI.
+</details>
