@@ -4,6 +4,7 @@ from databricks import sql
 from dotenv import load_dotenv
 import pandas as pd
 import streamlit as st
+from briefing_agent import BriefingResult, run_briefing
 
 env_path = Path(__file__).resolve().parents[1] / ".env"
 if env_path.exists():
@@ -365,49 +366,143 @@ with tab_scout:
 # TAB 4: AI BRIEFING AGENT (Databricks Genie + Gemini)
 # =========================================================
 
-from briefing_agent import ListLogHandler, generate_briefing_with_logs, logger
-
-@st.cache_data(ttl=300, show_spinner=False)
-def cached_briefing(prompt_text: str) -> tuple[str, list[str]]:
-    return generate_briefing_with_logs(prompt_text)
-
-
 with tab_ai:
-    st.subheader("🤖 Genie + Gemini FPL Briefing Agent")
-    st.caption("Queries your Unity Catalog Metric Views via Databricks Genie and synthesizes an actionable report.")
+    col_title, col_reset = st.columns([5, 1])
+    with col_title:
+        st.subheader("🤖 FPL Briefing Agent v2")
+        st.caption("Databricks Serving Endpoint + Genie v2 + deterministische Regel- & Grounding-Checks.")
+    with col_reset:
+        if st.button("Neuer Chat", width="stretch"):
+            for key in (
+                "ai_history",
+                "ai_user_requests",
+                "ai_conversation_id",
+                "ai_pending_prompt",
+                "ai_error",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
 
-    preset = st.selectbox(
-        "Quick Presets",
-        options=[
-            "What should be my starting lineup, captaincy, and bench order for the next gameweek, and are any transfers recommended?",
-            "Audit my current squad for injuries, suspension risks, and weak fixtures, and recommend my best legal transfer(s).",
-            "Who are the best budget midfielders and defenders under £6.5m for the next 3 gameweeks?",
-        ],
-    )
-    custom_prompt = st.text_area("Prompt", value=preset, height=90)
+    st.session_state.setdefault("ai_history", [])
+    st.session_state.setdefault("ai_user_requests", [])
+    st.session_state.setdefault("ai_conversation_id", None)
 
-    if st.button("Generate Grounded Briefing", type="primary"):
-        ui_capture = ListLogHandler()
-        logger.addHandler(ui_capture)
-        try:
-            with st.spinner("Querying Databricks Genie & synthesizing with Gemini..."):
-                report, logs = cached_briefing(custom_prompt.strip())
-            st.session_state["last_briefing"] = report
-            st.session_state["last_briefing_logs"] = logs
-            st.session_state.pop("last_briefing_error", None)
-        except Exception as exc:
-            st.session_state.pop("last_briefing", None)
-            st.session_state["last_briefing_logs"] = list(ui_capture.records)
-            st.session_state["last_briefing_error"] = str(exc)
-        finally:
-            logger.removeHandler(ui_capture)
+    if not st.session_state["ai_history"] and not st.session_state.get("ai_pending_prompt"):
+        presets = [
+            "What should be my starting lineup, captaincy, bench order, and best legal transfer?",
+            "Are any players in my current squad injured, doubtful, or facing a suspension?",
+            "Best nailed midfielders under £8.0m for the next 3 gameweeks?",
+        ]
+        st.caption("Schnellstart:")
+        pcols = st.columns(len(presets))
+        for idx, (col, text) in enumerate(zip(pcols, presets)):
+            if col.button(text, key=f"ai_preset_{idx}", width="stretch"):
+                st.session_state["ai_pending_prompt"] = text
+                st.rerun()
 
-    if "last_briefing_error" in st.session_state:
-        st.error(f"Briefing Agent failed: {st.session_state['last_briefing_error']}")
+    for t_idx, turn in enumerate(st.session_state["ai_history"]):
+        res: BriefingResult = turn["result"]
+        with st.chat_message("user"):
+            st.markdown(turn["user"])
 
-    if "last_briefing" in st.session_state:
-        st.markdown(st.session_state["last_briefing"])
+        with st.chat_message("assistant"):
+            badges = res.checks.get("badges") or []
+            st.caption(" · ".join([f"Intent: `{res.intent}`", *badges]))
 
-    if st.session_state.get("last_briefing_logs"):
-        with st.expander("📋 Execution Logs", expanded="last_briefing_error" in st.session_state):
-            st.code("\n".join(st.session_state["last_briefing_logs"]), language="text")
+            for warn in res.grounding_warnings:
+                st.warning(f"Grounding-Hinweis: {warn}")
+
+            data_warnings = res.checks.get("data_warnings") or []
+            if data_warnings:
+                st.info("Datenhinweis: " + " | ".join(data_warnings))
+
+            st.markdown(res.report)
+
+            with st.expander("Sources, SQL & Checks", expanded=False):
+                if res.analytical_checks:
+                    st.markdown("**Geplante Analyse-Checks:**")
+                    for chk in res.analytical_checks:
+                        st.markdown(f"- {chk}")
+
+                if not res.evidence:
+                    st.caption("Keine Genie-Abfrage ausgeführt (z. B. Out-of-Scope-Anfrage).")
+
+                for q_idx, item in enumerate(res.evidence, start=1):
+                    st.markdown(f"**[G{q_idx}]** {item['question']}")
+                    if item.get("conversation_url"):
+                        st.markdown(f"[Genie-Conversation öffnen]({item['conversation_url']})")
+                    if item.get("error"):
+                        st.error(item["error"])
+                    if item.get("truncated"):
+                        st.warning(
+                            f"Abgeschnitten: {item.get('total_rows', len(item.get('rows') or []))} Zeilen gefunden, "
+                            f"{len(item.get('rows') or [])} verwendet."
+                        )
+                    if item.get("sql"):
+                        st.code(item["sql"], language="sql")
+                    rows = item.get("rows") or []
+                    if rows:
+                        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+                    else:
+                        st.caption("0 Zeilen zurückgegeben.")
+                    if q_idx < len(res.evidence):
+                        st.divider()
+
+                st.caption(res.notes)
+
+            if res.logs:
+                with st.expander("Execution Logs", expanded=False):
+                    st.code("\n".join(res.logs), language="text")
+
+            if t_idx == len(st.session_state["ai_history"]) - 1 and res.follow_ups:
+                st.caption("Follow-up direkt stellen:")
+                fcols = st.columns(len(res.follow_ups))
+                for f_idx, (col, fq) in enumerate(zip(fcols, res.follow_ups)):
+                    if col.button(fq, key=f"ai_fu_{t_idx}_{f_idx}", width="stretch"):
+                        st.session_state["ai_pending_prompt"] = fq
+                        st.rerun()
+
+    if st.session_state.get("ai_error"):
+        st.error(f"Briefing Agent fehlgeschlagen: {st.session_state['ai_error']}")
+
+    with st.form("ai_briefing_form", clear_on_submit=True):
+        placeholder = (
+            "Follow-up stellen (z. B. 'Und wer wäre eine Alternative unter £6.5m?')"
+            if st.session_state["ai_history"]
+            else "Frage zu Kader, Aufstellung, Transfers oder Scouting stellen..."
+        )
+        prompt_input = st.text_area(
+            "Frage",
+            placeholder=placeholder,
+            height=80,
+            label_visibility="collapsed",
+        )
+        if st.form_submit_button("Frage senden", type="primary") and prompt_input.strip():
+            st.session_state["ai_pending_prompt"] = prompt_input.strip()
+            st.session_state.pop("ai_error", None)
+            st.rerun()
+
+    pending = st.session_state.pop("ai_pending_prompt", None)
+    if pending:
+        st.session_state.pop("ai_error", None)
+        with st.status("Starte Briefing-Pipeline...", expanded=True) as status:
+            def _on_progress(msg: str) -> None:
+                status.update(label=msg)
+                st.write(msg)
+
+            try:
+                result = run_briefing(
+                    pending,
+                    previous_user_requests=st.session_state["ai_user_requests"],
+                    conversation_id=st.session_state["ai_conversation_id"],
+                    on_progress=_on_progress,
+                )
+                status.update(label="Briefing fertig", state="complete", expanded=False)
+                st.session_state["ai_history"].append({"user": pending, "result": result})
+                st.session_state["ai_user_requests"].append(pending)
+                st.session_state["ai_conversation_id"] = result.conversation_id
+                st.rerun()
+            except Exception as exc:
+                status.update(label="Fehler in der Pipeline", state="error", expanded=True)
+                st.session_state["ai_error"] = str(exc)
+                st.error(f"Briefing Agent fehlgeschlagen: {exc}")

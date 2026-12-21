@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+05_agent/genie_space_backup.json
+05_agent/genie_space_preview.json
