@@ -71,18 +71,29 @@ def detect_evidence_kind(rows: list[dict[str, Any]]) -> str:
         return "my_squad"
     if "gameweek_id" in keys and keys & {"gw_points", "net_gw_points", "overall_rank"}:
         return "history"
-    if "player_name" in keys and keys & {"position", "horizon_score", "goals_prevented"}:
+    if "player_name" in keys and keys & {"position", "horizon_index_3gw", "goals_prevented"}:
         return "scouting"
     return "other"
 
+def _effective_next_match_xpts(p: dict[str, Any]) -> float:
+    base = (
+        p["xpts_next_match"]
+        if p.get("xpts_next_match") is not None
+        else ((p.get("horizon_index_3gw") or 0.0) / 10.0)
+    )
+    if p.get("status") == "d" and p.get("selection_prob") is not None:
+        return round(base * p["selection_prob"], 4)
+    return base
 
-def _player_sort_key(player: dict[str, Any]) -> tuple[int, float, float, float]:
-    available_rank = 0 if player["status"] in HARD_OUT_STATUSES else 1
+
+def _player_sort_key(p: dict[str, Any]) -> tuple[int, float, float, float, float]:
+    avail_rank = 0 if p.get("status") in HARD_OUT_STATUSES else 1
     return (
-        available_rank,
-        player["horizon_score"] if player["horizon_score"] is not None else -1.0,
-        player["selection_prob"] if player["selection_prob"] is not None else 0.0,
-        player["current_form"] if player["current_form"] is not None else 0.0,
+        avail_rank,
+        _effective_next_match_xpts(p),
+        p["horizon_index_3gw"] if p.get("horizon_index_3gw") is not None else -1.0,
+        p["selection_prob"] if p.get("selection_prob") is not None else 0.0,
+        p["current_form"] if p.get("current_form") is not None else 0.0,
     )
 
 
@@ -122,15 +133,23 @@ def optimize_starting_xi(squad_rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": name,
                 "position": pos,
                 "team": team,
+                "is_starter": _to_bool(_get(nr, "is_starter", default=False)),
                 "status": str(_get(nr, "status", default="a")).strip().lower(),
                 "suspension_risk": _to_bool(_get(nr, "suspension_risk", default=False)),
-                "horizon_score": _to_float(_get(nr, "horizon_score")),
                 "selection_prob": _to_float(_get(nr, "selection_prob", "selection_probability")),
                 "current_form": _to_float(_get(nr, "current_form")),
                 "selling_price_m": _to_float(_get(nr, "selling_price_m", "selling_price")),
                 "current_price_m": _to_float(_get(nr, "current_price_m", "current_price")),
                 "next_3": _get(nr, "next_3_opponents", "next_3"),
                 "next_3_fdr": _to_float(_get(nr, "next_3_fdr", "next_3_avg_fdr")),
+                "horizon_index_3gw": _to_float(_get(nr, "horizon_index_3gw")),
+                "xpts_next_match": _to_float(_get(nr, "xpts_next_match")),
+                "xpts_next_3gw": _to_float(_get(nr, "xpts_next_3gw")),
+                "selected_by_percent": _to_float(_get(nr, "selected_by_percent")),
+                "yellow_cards": _to_float(_get(nr, "season_yellow_cards", "yellow_cards")),
+                "red_cards": _to_float(_get(nr, "season_red_cards", "red_cards")),
+                "chance_of_playing": _to_float(_get(nr, "chance_of_playing", "chance_of_playing_next_round")),
+                "next_1": _get(nr, "next_1_opponent", "next_1"),
             }
         )
 
@@ -144,7 +163,7 @@ def optimize_starting_xi(squad_rows: list[dict[str, Any]]) -> dict[str, Any]:
         for pos in ("GKP", "DEF", "MID", "FWD")
     }
 
-    has_horizon = any(pl["horizon_score"] is not None for pl in players)
+    has_horizon = any(pl["horizon_index_3gw"] is not None or pl["xpts_next_match"] is not None for pl in players)
     risk_flags: list[dict[str, Any]] = []
     for pl in players:
         reasons: list[str] = []
@@ -154,8 +173,8 @@ def optimize_starting_xi(squad_rows: list[dict[str, Any]]) -> dict[str, Any]:
             reasons.append("Suspension Risk")
         if pl["selection_prob"] is not None and pl["selection_prob"] < 0.75:
             reasons.append(f"Selection Prob {pl['selection_prob']:.2f} < 0.75")
-        if pl["horizon_score"] is not None and pl["horizon_score"] < 3.0:
-            reasons.append(f"Horizon {pl['horizon_score']:.2f} < 3.0")
+            if pl["horizon_index_3gw"] is not None and pl["horizon_index_3gw"] < 30.0:
+                reasons.append(f"Horizon Index {pl['horizon_index_3gw']:.1f} < 30.0")
         if reasons:
             risk_flags.append({"name": pl["name"], "team": pl["team"], "position": pl["position"], "reasons": reasons})
 
@@ -172,7 +191,7 @@ def optimize_starting_xi(squad_rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     if not has_horizon or len(by_pos["GKP"]) < 1 or len(by_pos["DEF"]) < 3 or len(by_pos["MID"]) < 2 or len(by_pos["FWD"]) < 1:
         if not has_horizon:
-            issues.append("Horizon Score fehlt in den Squad-Rows; keine automatische XI-Optimierung moeglich.")
+            issues.append("Horizon Index 3GW fehlt in den Squad-Rows; keine automatische XI-Optimierung moeglich.")
         return result
 
     best_tuple: tuple[float, float, float] | None = None
@@ -180,55 +199,70 @@ def optimize_starting_xi(squad_rows: list[dict[str, Any]]) -> dict[str, Any]:
     best_xi: list[dict[str, Any]] = []
 
     for d_cnt, m_cnt, f_cnt in LEGAL_FORMATIONS:
-        if len(by_pos["DEF"]) < d_cnt or len(by_pos["MID"]) < m_cnt or len(by_pos["FWD"]) < f_cnt:
-            continue
-        xi = by_pos["GKP"][:1] + by_pos["DEF"][:d_cnt] + by_pos["MID"][:m_cnt] + by_pos["FWD"][:f_cnt]
-        score = (
-            round(sum((p["horizon_score"] or 0.0) for p in xi if p["status"] not in HARD_OUT_STATUSES), 4),
-            round(sum((p["selection_prob"] or 0.0) for p in xi), 4),
-            round(sum((p["current_form"] or 0.0) for p in xi), 4),
-        )
-        if best_tuple is None or score > best_tuple:
-            best_tuple = score
-            best_formation = (d_cnt, m_cnt, f_cnt)
-            best_xi = xi
+            if len(by_pos["DEF"]) < d_cnt or len(by_pos["MID"]) < m_cnt or len(by_pos["FWD"]) < f_cnt:
+                continue
+            xi = by_pos["GKP"][:1] + by_pos["DEF"][:d_cnt] + by_pos["MID"][:m_cnt] + by_pos["FWD"][:f_cnt]
+            available_xi = [p for p in xi if p["status"] not in HARD_OUT_STATUSES]
+            score = (
+                len(available_xi),
+                round(sum(_effective_next_match_xpts(p) for p in available_xi), 4),
+                round(sum((p["horizon_index_3gw"] or 0.0) for p in available_xi), 4),
+                round(sum((p["current_form"] or 0.0) for p in available_xi), 4),
+            )
+            if best_tuple is None or score > best_tuple:
+                best_tuple = score
+                best_formation = (d_cnt, m_cnt, f_cnt)
+                best_xi = xi
 
-    if best_formation is None:
-        issues.append("Keine valide FPL-Formation aus den vorhandenen Zeilen bildbar.")
-        return result
+            if best_formation is None:
+                issues.append("Keine valide FPL-Formation aus den vorhandenen Zeilen bildbar.")
+                return result
 
-    xi_ids = {(p["name"].lower(), p["position"], p["team"]) for p in best_xi}
-    bench_gkp = [p for p in by_pos["GKP"] if (p["name"].lower(), p["position"], p["team"]) not in xi_ids]
-    bench_outfield = sorted(
-        [p for p in players if p["position"] != "GKP" and (p["name"].lower(), p["position"], p["team"]) not in xi_ids],
-        key=_player_sort_key,
-        reverse=True,
-    )
+            xi_ids = {(p["name"].lower(), p["position"], p["team"]) for p in best_xi}
+            bench_gkp = [p for p in by_pos["GKP"] if (p["name"].lower(), p["position"], p["team"]) not in xi_ids]
+            bench_outfield = sorted(
+                [p for p in players if p["position"] != "GKP" and (p["name"].lower(), p["position"], p["team"]) not in xi_ids],
+                key=_player_sort_key,
+                reverse=True,
+            )
 
-    cap_candidates = sorted(
-        best_xi,
-        key=lambda p: (
-            1 if (p["status"] == "a" and (p["selection_prob"] is None or p["selection_prob"] >= 0.75)) else 0,
-            p["horizon_score"] if p["horizon_score"] is not None else -1.0,
-            p["selection_prob"] if p["selection_prob"] is not None else 0.0,
-            p["current_form"] if p["current_form"] is not None else 0.0,
-        ),
-        reverse=True,
-    )
+            cap_candidates = sorted(
+                [p for p in best_xi if p["status"] not in HARD_OUT_STATUSES] or best_xi,
+                key=lambda p: (
+                    1 if (p["status"] == "a" and (p["selection_prob"] is None or p["selection_prob"] >= 0.75)) else 0,
+                    p["horizon_index_3gw"] if p["horizon_index_3gw"] is not None else -1.0,
+                    p["selection_prob"] if p["selection_prob"] is not None else 0.0,
+                    p["current_form"] if p["current_form"] is not None else 0.0,
+                ),
+                reverse=True,
+            )
 
-    result.update(
-        {
-            "formation": f"{best_formation[0]}-{best_formation[1]}-{best_formation[2]}",
-            "starting_xi_horizon_sum": round(sum((p["horizon_score"] or 0.0) for p in best_xi), 2),
-            "starting_xi": best_xi,
-            "bench_gkp": bench_gkp[:1],
-            "bench_outfield": bench_outfield[:3],
-            "captain": cap_candidates[0]["name"] if cap_candidates else None,
-            "vice_captain": cap_candidates[1]["name"] if len(cap_candidates) > 1 else None,
-        }
-    )
-    return result
+            current_xi = [p["name"] for p in players if p["is_starter"]]
+            current_bench = [p["name"] for p in players if not p["is_starter"]]
+            rec_xi_set = {p["name"] for p in best_xi}
+            cur_xi_set = set(current_xi)
 
+            result.update(
+                {
+                    "formation": f"{best_formation[0]}-{best_formation[1]}-{best_formation[2]}",
+                    "starting_xi_xpts_next_match_sum": round(
+                        sum(_effective_next_match_xpts(p) for p in best_xi if p["status"] not in HARD_OUT_STATUSES), 2),
+                    "starting_xi_horizon_index_sum": round(
+                        sum((p["horizon_index_3gw"] or 0.0) for p in best_xi if p["status"] not in HARD_OUT_STATUSES), 1),
+                    "starting_xi": best_xi,
+                    "bench_gkp": bench_gkp[:1],
+                    "bench_outfield": bench_outfield[:3],
+                    "captain": cap_candidates[0]["name"] if cap_candidates else None,
+                    "vice_captain": cap_candidates[1]["name"] if len(cap_candidates) > 1 else None,
+                    "current_xi": current_xi,
+                    "current_bench": current_bench,
+                    "changes_vs_current": {
+                        "move_into_xi": [p["name"] for p in best_xi if p["name"] not in cur_xi_set],
+                        "move_to_bench": [p["name"] for p in players if p["is_starter"] and p["name"] not in rec_xi_set],
+                    },
+                }
+            )
+            return result
 
 def evaluate_transfers(transfer_rows: list[dict[str, Any]], free_transfers: int | None) -> dict[str, Any]:
     """Bewertet legale 1-for-1-Transfers anhand von Free Transfers und Horizon Gain."""
@@ -241,7 +275,7 @@ def evaluate_transfers(transfer_rows: list[dict[str, Any]], free_transfers: int 
         in_name = _get(nr, "in_name")
         if not out_name or not in_name:
             continue
-        gain = _to_float(_get(nr, "horizon_score_gain"))
+        gain = _to_float(_get(nr, "horizon_index_gain"))
         rem_bank = _to_float(_get(nr, "remaining_bank_m"))
         if rem_bank is not None and rem_bank < -1e-6:
             issues.append(f"{out_name} -> {in_name} hat negative Restbank ({rem_bank:.1f}m).")
@@ -258,27 +292,49 @@ def evaluate_transfers(transfer_rows: list[dict[str, Any]], free_transfers: int 
 
         parsed.append(
             {
-                "out_name": str(out_name),
-                "out_team": str(_get(nr, "out_team", default="")),
-                "in_name": str(in_name),
-                "in_team": str(_get(nr, "in_team", default="")),
-                "position": _norm_pos(_get(nr, "position")),
+                "out_name": _get(nr, "out_name"),
+                "out_team": _get(nr, "out_team"),
+                "position": _get(nr, "position"),
                 "out_selling_price_m": _to_float(_get(nr, "out_selling_price_m")),
+                "out_selected_by_percent": _to_float(_get(nr, "out_selected_by_percent")),
+                "out_horizon_index_3gw": _to_float(_get(nr, "out_horizon_index_3gw", "out_horizon_index_3gw")),
+                "out_xpts_next_match": _to_float(_get(nr, "out_xpts_next_match")),
+                "out_xpts_next_3gw": _to_float(_get(nr, "out_xpts_next_3gw")),
+                "in_name": _get(nr, "in_name"),
+                "in_team": _get(nr, "in_team"),
                 "in_price_m": _to_float(_get(nr, "in_price_m")),
-                "horizon_score_gain": gain,
-                "remaining_bank_m": rem_bank,
-                "cost_label": hit_label,
-                "hit_points": hit_points,
+                "in_selected_by_percent": _to_float(_get(nr, "in_selected_by_percent")),
+                "in_suspension_risk": _to_bool(_get(nr, "in_suspension_risk", default=False)),
+                "in_yellow_cards": _to_float(_get(nr, "in_yellow_cards")),
+                "in_red_cards": _to_float(_get(nr, "in_red_cards")),
+                "in_next_1": _get(nr, "in_next_1"),
+                "in_next_3": _get(nr, "in_next_3"),
+                "in_horizon_index_3gw": _to_float(_get(nr, "in_horizon_index_3gw", "in_horizon_index_3gw")),
+                "in_transfer_index": _to_float(_get(nr, "in_transfer_index")),
+                "horizon_index_gain": _to_float(_get(nr, "horizon_index_gain", "horizon_index_gain")),
+                "in_xpts_next_match": _to_float(_get(nr, "in_xpts_next_match")),
+                "in_xpts_next_3gw": _to_float(_get(nr, "in_xpts_next_3gw")),
+                "in_xpts_next_3gw_adj": _to_float(_get(nr, "in_xpts_next_3gw_adj")),
+                "xpts_gain_3gw": _to_float(_get(nr, "xpts_gain_3gw")),
+                "remaining_bank_m": _to_float(_get(nr, "remaining_bank_m")),
             }
         )
 
-    parsed.sort(key=lambda t: t["horizon_score_gain"] if t["horizon_score_gain"] is not None else -999.0, reverse=True)
+    parsed.sort(key=lambda t: t["horizon_index_gain"] if t["horizon_index_gain"] is not None else -999.0, reverse=True)
+    if free_transfers is None:
+            ft_note = "unknown (verify free transfers)"
+    elif free_transfers >= 1:
+        ft_note = f"{free_transfers} free transfer(s) AVAILABLE — first {free_transfers} move(s) cost 0 pts (NOT already used)"
+    else:
+        ft_note = "0 free transfers remaining — every move costs a -4 pt hit"
+
     return {
         "count": len(parsed),
-        "free_transfers_used": free_transfers,
+        "free_transfers_available": free_transfers,
+        "transfer_budget_note": ft_note,
         "top_recommendations": parsed[:5],
         "issues": issues,
-    }
+        }
 
 
 def validate_wildcard_squad(players: list[dict[str, Any]], budget: float = 100.0) -> dict[str, Any]:
@@ -351,7 +407,7 @@ def run_deterministic_checks(
             transfer_summary = evaluate_transfers(rows, ft)
 
     # Falls Transfer-Query vor Squad-Query lief, Free Transfers nachtragen
-    if transfer_summary and optimal_xi and transfer_summary.get("free_transfers_used") is None:
+    if transfer_summary and optimal_xi and transfer_summary.get("free_transfers_available") is None:
         ft = optimal_xi.get("free_transfers")
         if ft is not None:
             transfer_summary = evaluate_transfers(

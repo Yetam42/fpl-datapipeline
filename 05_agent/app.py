@@ -47,8 +47,8 @@ def query_fpl_metrics(gw_min: int, gw_max: int, max_price: float, positions: tup
       `Next 3 Opponents` AS next_3_opponents,
       ROUND(MEASURE(`Selection Probability`), 2) AS p_play,
       ROUND(MEASURE(`Current Form`), 2) AS form,
-      ROUND(MEASURE(`Horizon Score`), 2) AS horizon_score,
-      ROUND(MEASURE(`Horizon Value Score`), 3) AS horizon_value_score,
+      ROUND(MEASURE(`Horizon Index 3GW`), 2) AS horizon_index_3gw,
+      ROUND(MEASURE(`Horizon Value Index`), 3) AS horizon_value_index,
       ROUND(MEASURE(`Next 3 Avg FDR`), 2) AS next_3_avg_fdr,
       ROUND(MEASURE(`Rolling 4GW xGI per 90`), 2) AS r4_xgi_per_90,
       ROUND(MEASURE(`Defensive Contributions per 90`), 2) AS def_contrib_per_90,
@@ -69,7 +69,7 @@ def query_fpl_metrics(gw_min: int, gw_max: int, max_price: float, positions: tup
       AND `Current Price` <= {float(max_price)}
       AND `Position` IN ({pos_list_sql})
     GROUP BY ALL
-    ORDER BY horizon_score DESC
+    ORDER BY horizon_index_3gw DESC
     """
     return run_sql(query)
 
@@ -125,14 +125,17 @@ with tab_squad:
           `Team Short` AS team,
           `Status` AS status,
           `Suspension Risk` AS suspension_risk,
+          `Next 1 Opponent` AS next_1_opponent,
           `Next 3 Opponents` AS next_3_opponents,
+          ROUND(MEASURE(`xPts Next Match`), 2) AS xpts_next_match,
+          ROUND(MEASURE(`xPts Next 3GW`), 2) AS xpts_next_3gw,
           ROUND(MEASURE(`Purchase Price`), 1) AS purchase_price_m,
           ROUND(MEASURE(`Selling Price`), 1) AS selling_price_m,
           ROUND(MEASURE(`Current Price`), 1) AS current_price_m,
           ROUND(MEASURE(`Selection Probability`), 2) AS p_play,
           ROUND(MEASURE(`Current Form`), 2) AS form,
           ROUND(MEASURE(`Next 3 Avg FDR`), 2) AS next_3_avg_fdr,
-          ROUND(MEASURE(`Horizon Score`), 2) AS horizon_score,
+          ROUND(MEASURE(`Horizon Index 3GW`), 1) AS horizon_index_3gw,
           ROUND(MEASURE(`Bank`), 1) AS bank_m,
           ROUND(MEASURE(`Team Value`), 1) AS team_value_m,
           MEASURE(`Free Transfers`) AS free_transfers,
@@ -153,7 +156,7 @@ with tab_squad:
             squad_df,
             [
                 "slot", "purchase_price_m", "selling_price_m", "current_price_m",
-                "p_play", "form", "next_3_avg_fdr", "horizon_score",
+                "p_play", "form", "next_3_avg_fdr", "horizon_index_3gw",
                 "bank_m", "team_value_m", "free_transfers",
             ],
         )
@@ -173,14 +176,14 @@ with tab_squad:
                 (squad_df["status"] != "a")
                 | (squad_df["suspension_risk"] == True)
                 | (squad_df["p_play"] < 0.75)
-                | (squad_df["horizon_score"] < 3.0)
+                | (squad_df["horizon_index_3gw"] < 3.0)
             )
         ]
         if not risky_starters.empty:
             alerts = [
                 f"**{r['player_name']}** ({r['team']} — status: `{r['status']}`, "
                 f"p_play: `{r['p_play']:.2f}`, card_risk: `{r['suspension_risk']}`, "
-                f"horizon: `{r['horizon_score']:.2f}`)"
+                f"horizon: `{r['horizon_index_3gw']:.1f}`)"
                 for _, r in risky_starters.iterrows()
             ]
             st.warning("⚠️ **Starter Audit Flags:**\n- " + "\n- ".join(alerts))
@@ -189,20 +192,20 @@ with tab_squad:
 
         col_xi, col_bench = st.columns([2, 1])
         with col_xi:
-            st.subheader("Starting XI (Ordered by Horizon Score)")
+            st.subheader("Starting XI (Ordered by Horizon Index 3GW)")
             xi_chart = (
                 squad_df[squad_df["is_starter"] == True]
-                .sort_values("horizon_score", ascending=False)
+                .sort_values("horizon_index_3gw", ascending=False)
                 .set_index("player_name")
             )
-            st.bar_chart(xi_chart["horizon_score"])
+            st.bar_chart(xi_chart["horizon_index_3gw"])
 
         with col_bench:
             st.subheader("Optimal Bench Order")
             bench_df = (
                 squad_df[squad_df["is_starter"] == False]
-                .sort_values("horizon_score", ascending=False)[
-                    ["slot", "player_name", "position", "team", "horizon_score", "next_3_opponents"]
+                .sort_values("horizon_index_3gw", ascending=False)[
+                    ["slot", "player_name", "position", "team", "horizon_index_3gw", "next_3_opponents"]
                 ]
             )
             st.dataframe(bench_df, width="stretch", hide_index=True)
@@ -214,7 +217,7 @@ with tab_squad:
                     "slot", "is_starter", "is_captain", "is_vice_captain", "player_name",
                     "position", "team", "purchase_price_m", "selling_price_m", "current_price_m",
                     "status", "suspension_risk", "p_play", "form", "next_3_opponents",
-                    "next_3_avg_fdr", "horizon_score",
+                    "next_3_avg_fdr", "horizon_index_3gw",
                 ]
             ],
             width="stretch",
@@ -244,21 +247,25 @@ with tab_transfers:
     recs_df = run_sql("""
         SELECT
           out_name, out_team, position, out_selling_price_m, out_status,
-          out_suspension_risk, out_horizon_score, out_next_3,
-          in_name, in_team, in_price_m, in_form, in_next_3, in_next_3_fdr,
-          in_horizon_score, horizon_score_gain, remaining_bank_m
+          out_suspension_risk, out_horizon_index_3gw,
+          out_xpts_next_match, out_xpts_next_3gw, out_next_3,
+          in_name, in_team, in_price_m, in_form,
+          in_suspension_risk, in_yellow_cards, in_next_1, in_next_3, in_next_3_fdr,
+          in_horizon_index_3gw, in_transfer_index, horizon_index_gain,
+          in_xpts_next_match, in_xpts_next_3gw, in_xpts_next_3gw_adj,
+          xpts_gain_3gw, remaining_bank_m
         FROM fpl_analytics.03_gold.gold_transfer_recommendations
-        ORDER BY horizon_score_gain DESC
+        ORDER BY horizon_index_gain DESC, xpts_gain_3gw DESC
     """)
 
     if recs_df.empty:
-        st.info("No legal 1-for-1 upgrades with > 0.50 Horizon Score gain found for your current squad and budget.")
+        st.info("No legal 1-for-1 upgrades with > 0.50 Horizon Index 3GW gain found for your current squad and budget.")
     else:
         recs_df = to_numeric_cols(
             recs_df,
             [
-                "out_selling_price_m", "out_horizon_score", "in_price_m", "in_form",
-                "in_next_3_fdr", "in_horizon_score", "horizon_score_gain", "remaining_bank_m",
+                "out_selling_price_m", "out_horizon_index_3gw", "in_price_m", "in_form",
+                "in_next_3_fdr", "in_horizon_index_3gw", "horizon_index_gain", "remaining_bank_m",
             ],
         )
         f1, f2 = st.columns(2)
@@ -281,7 +288,7 @@ with tab_transfers:
             st.subheader("Top Legal 1-for-1 Upgrades by 3-GW Horizon Gain")
             chart_recs = filtered_recs.head(12).copy()
             chart_recs["move"] = chart_recs["out_name"] + " → " + chart_recs["in_name"]
-            st.bar_chart(chart_recs.set_index("move")["horizon_score_gain"])
+            st.bar_chart(chart_recs.set_index("move")["horizon_index_gain"])
 
             st.dataframe(filtered_recs, width="stretch", hide_index=True)
 
@@ -295,7 +302,7 @@ with tab_scout:
         st.warning("No data returned for the selected filters.")
     else:
         numeric_cols = [
-            "price_m", "p_play", "form", "horizon_score", "horizon_value_score",
+            "price_m", "p_play", "form", "horizon_index_3gw", "horizon_value_index",
             "next_3_avg_fdr", "r4_xgi_per_90", "def_contrib_per_90", "goals_prevented",
             "total_points", "appearances", "total_minutes", "goals",
             "total_xg", "total_xa", "total_xgi", "xg_overperf",
@@ -307,8 +314,8 @@ with tab_scout:
         if df_filtered.empty:
             st.warning("No players match the minimum minutes / selection probability thresholds. Lower the sliders in the sidebar.")
         else:
-            top_horizon = df_filtered.sort_values("horizon_score", ascending=False).iloc[0]
-            best_horizon_val = df_filtered.sort_values("horizon_value_score", ascending=False).iloc[0]
+            top_horizon = df_filtered.sort_values("horizon_index_3gw", ascending=False).iloc[0]
+            best_horizon_val = df_filtered.sort_values("horizon_value_index", ascending=False).iloc[0]
             top_scorer = df_filtered.sort_values("total_points", ascending=False).iloc[0]
             top_r4_xgi = df_filtered.sort_values("r4_xgi_per_90", ascending=False).iloc[0]
 
@@ -316,12 +323,12 @@ with tab_scout:
             c1.metric(
                 "Top 3-GW Horizon",
                 f"{top_horizon['player_name']} ({top_horizon['team']})",
-                f"{top_horizon['horizon_score']:.2f} ({top_horizon['next_3_opponents']})",
+                f"{top_horizon['horizon_index_3gw']:.1f} ({top_horizon['next_3_opponents']})",
             )
             c2.metric(
                 "Best Horizon Value",
                 f"{best_horizon_val['player_name']} (£{best_horizon_val['price_m']:.1f}m)",
-                f"{best_horizon_val['horizon_value_score']:.3f} / £m",
+                f"{best_horizon_val['horizon_value_index']:.3f} / £m",
             )
             c3.metric(
                 "Season Top Scorer",
@@ -338,14 +345,14 @@ with tab_scout:
 
             col_left, col_right = st.columns(2)
             with col_left:
-                st.subheader("Top 15 Players by 3-GW Horizon Score")
-                top15_h = df_filtered.sort_values("horizon_score", ascending=False).head(15).set_index("player_name")
-                st.bar_chart(top15_h["horizon_score"])
+                st.subheader("Top 15 Players by 3-GW Horizon Index 3GW")
+                top15_h = df_filtered.sort_values("horizon_index_3gw", ascending=False).head(15).set_index("player_name")
+                st.bar_chart(top15_h["horizon_index_3gw"])
 
             with col_right:
-                st.subheader("Top 15 Budget Value Picks (Horizon Score / £m)")
-                top15_hv = df_filtered.sort_values("horizon_value_score", ascending=False).head(15).set_index("player_name")
-                st.bar_chart(top15_hv["horizon_value_score"])
+                st.subheader("Top 15 Budget Value Picks (Horizon Index 3GW / £m)")
+                top15_hv = df_filtered.sort_values("horizon_value_index", ascending=False).head(15).set_index("player_name")
+                st.bar_chart(top15_hv["horizon_value_index"])
 
             st.subheader("Player Scouting Table")
             st.dataframe(
@@ -353,7 +360,7 @@ with tab_scout:
                     [
                         "player_name", "position", "team", "price_m", "status", "suspension_risk",
                         "p_play", "form", "next_3_opponents", "next_3_avg_fdr",
-                        "horizon_score", "horizon_value_score", "r4_xgi_per_90",
+                        "horizon_index_3gw", "horizon_value_index", "r4_xgi_per_90",
                         "def_contrib_per_90", "goals_prevented", "total_points",
                         "total_minutes", "pts_per_90", "total_xgi",
                     ]

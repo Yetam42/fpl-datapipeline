@@ -21,7 +21,7 @@ SAMPLE_QUESTIONS: list[str] = [
     "What are my top 5 legal 1-for-1 transfer upgrades right now?",
     "Best nailed midfielders under £8.0m for the next 3 gameweeks?",
     "Compare Haaland and Mbeumo over the next 3 gameweeks.",
-    "Which goalkeepers lead in Horizon Score and Goals Prevented?",
+    "Which goalkeepers lead in Horizon Index 3GW and Goals Prevented?",
 ]
 
 
@@ -166,11 +166,6 @@ DATA_SOURCES: list[dict[str, Any]] = [
                 ["FT", "free moves", "freie Transfers"],
             ),
             _col(
-                "Horizon Score",
-                "Composite 3-gameweek expected-value score adjusted for position weights, nailedness, availability, and suspension risk. NOT total season points.",
-                ["horizon", "3GW score", "projection"],
-            ),
-            _col(
                 "Selection Probability",
                 "Estimated probability (0.0 to 1.0) of starting/playing. Values >= 0.75 indicate nailed starters.",
                 ["p_play", "nailedness", "nailed", "Einsatzwahrscheinlichkeit"],
@@ -185,6 +180,16 @@ DATA_SOURCES: list[dict[str, Any]] = [
                 "Average Fixture Difficulty Rating (1 = easiest, 5 = hardest) over the next 3 matches. Lower is better.",
                 ["FDR", "fixture run", "difficulty", "Spielplanschwierigkeit"],
             ),
+            _col("Chance of Playing", "Official FPL availability percentage (0, 25, 50, 75, or 100; null = no flag).", ["chance of playing", "Einsatzchance"]),
+            _col("Season Yellow Cards", "Accumulated yellow cards this season.", ["yellow cards", "Gelbe Karten"]),
+            _col("Season Red Cards", "Accumulated red cards this season.", ["red cards", "Rote Karten"]),
+            _col("Next 1 Opponent", "Next single upcoming opponent and venue, e.g. 'NEW (A)'.", ["next opponent", "next fixture", "nächster Gegner"]),
+            _col("Horizon Index 3GW", "Relative 0-100 composite 3-GW rating (form, per-90 stats, 3-GW fixture mult, nailedness). NOT expected points. Excludes p_play and suspension risk.", ["horizon index", "3-GW rating"]),
+            _col("Horizon Value Index", "Horizon Index 3GW divided by current price in £m. Relative value index, NOT points per million.", ["value index"]),
+            _col("xPts Next Match", "Underfitted Poisson expected FPL points for the NEXT SINGLE fixture (excludes p_play and suspension risk).", ["xPts next match", "expected points", "erwartete Punkte"]),
+            _col("xPts Next 3GW", "Underfitted Poisson expected FPL points TOTAL over the next 3 fixtures (excludes p_play and suspension risk).", ["xPts 3GW", "expected points 3GW"]),
+            _col("Nailedness Multiplier", "0-1 playing-time stability score (75% recent 4-GW minutes, 25% season minutes).", ["nailedness", "minutes security"]),
+            _col("Selected By Percent", "Percentage of all FPL managers owning this player (TSB %).", ["ownership", "TSB", "teams selected by"]),
         ],
     },
     {
@@ -233,8 +238,6 @@ DATA_SOURCES: list[dict[str, Any]] = [
             ),
             _col("Penalties Order", "Team penalty-taker rank (1 = primary taker). Null if not on penalties.", ["pens", "penalty taker", "Elfmeter"]),
             _col("Next 3 Opponents", "Summary of the next 3 scheduled fixtures.", ["fixtures", "schedule"], format_assistance=True),
-            _col("Horizon Score", "Position-weighted 3-GW forward score with 180-min shrinkage, nailedness, and fixture difficulty. NOT total season points.", ["horizon", "3GW score"]),
-            _col("Horizon Value Score", "Horizon Score normalized by Current Price (value efficiency over next 3 GWs).", ["value score", "horizon value", "budget pick"]),
             _col("Selection Probability", "Estimated probability (0.0 to 1.0) of playing; >= 0.75 means nailed.", ["p_play", "nailed", "nailedness", "Einsatzwahrscheinlichkeit"]),
             _col("Current Form", "Official FPL rolling 30-day form.", ["form"]),
             _col("Rolling 4GW PPM", "Rolling 4-gameweek points per million.", ["recent PPM", "4GW value"]),
@@ -248,6 +251,17 @@ DATA_SOURCES: list[dict[str, Any]] = [
             _col("Points per Match", "Average FPL points per match played.", ["points per game", "PPG"]),
             _col("Points per 90", "FPL points normalized per 90 minutes played.", ["pts/90", "P90"]),
             _col("Points per Million", "Season Total Points divided by Current Price in £m.", ["PPM", "value", "Preis-Leistung"]),
+            _col("Chance of Playing", "Official FPL availability percentage (0, 25, 50, 75, or 100; null = no flag).", ["chance of playing", "Einsatzchance"]),
+            _col("Season Yellow Cards", "Accumulated yellow cards this season.", ["yellow cards", "Gelbe Karten"]),
+            _col("Season Red Cards", "Accumulated red cards this season.", ["red cards", "Rote Karten"]),
+            _col("Next 1 Opponent", "Next single upcoming opponent and venue, e.g. 'NEW (A)'.", ["next opponent", "next fixture", "nächster Gegner"]),
+            _col("Horizon Index 3GW", "Relative 0-100 composite 3-GW rating (form, per-90 stats, 3-GW fixture mult, nailedness). NOT expected points. Excludes p_play and suspension risk.", ["horizon index", "3-GW rating"]),
+            _col("Horizon Value Index", "Horizon Index 3GW divided by current price in £m. Relative value index, NOT points per million.", ["value index"]),
+            _col("xPts Next Match", "Underfitted Poisson expected FPL points for the NEXT SINGLE fixture (excludes p_play and suspension risk).", ["xPts next match", "expected points", "erwartete Punkte"]),
+            _col("xPts Next 3GW", "Underfitted Poisson expected FPL points TOTAL over the next 3 fixtures (excludes p_play and suspension risk).", ["xPts 3GW", "expected points 3GW"]),
+            _col("Nailedness Multiplier", "0-1 playing-time stability score (75% recent 4-GW minutes, 25% season minutes).", ["nailedness", "minutes security"]),
+            _col("Selected By Percent", "Percentage of all FPL managers owning this player (TSB %).", ["ownership", "TSB", "teams selected by"]),
+
         ],
     },
     {
@@ -256,7 +270,7 @@ DATA_SOURCES: list[dict[str, Any]] = [
         "description": (
             "Pre-validated legal 1-for-1 transfer upgrades for the manager's current squad. "
             "Already enforces selling-price budget limits, 3-players-per-club cap, and nailedness threshold. "
-            "Ranked by `horizon_score_gain` DESC."
+            "Ranked by `horizon_index_gain` DESC."
         ),
         "column_configs": [
             _col("out_name", "Player currently in the squad being sold.", ["sell", "outgoing"], entity_matching=True, format_assistance=True),
@@ -265,16 +279,31 @@ DATA_SOURCES: list[dict[str, Any]] = [
             _col("out_selling_price_m", "Realized selling price in £m for the outgoing player."),
             _col("out_status", "Availability status of outgoing player ('a', 'd', 'i', 's').", entity_matching=True, format_assistance=True),
             _col("out_suspension_risk", "True if outgoing player carries suspension risk."),
-            _col("out_horizon_score", "3-GW Horizon Score of the outgoing player."),
             _col("in_name", "Recommended incoming transfer target.", ["buy", "incoming", "target"], entity_matching=True, format_assistance=True),
             _col("in_team", "Three-letter club code of incoming player.", entity_matching=True, format_assistance=True),
             _col("in_price_m", "Current market price in £m of the incoming player."),
             _col("in_form", "Current FPL form of the incoming player."),
             _col("in_next_3", "Next 3 fixtures for the incoming player.", format_assistance=True),
             _col("in_next_3_fdr", "Average FDR over next 3 matches for incoming player."),
-            _col("in_horizon_score", "3-GW Horizon Score of the incoming player."),
-            _col("horizon_score_gain", "Net improvement in Horizon Score (in_horizon_score minus out_horizon_score). Primary ranking metric.", ["gain", "upgrade", "delta"]),
             _col("remaining_bank_m", "Leftover bank in £m after executing this swap.", ["bank after", "ITB after"]),
+            _col("out_selected_by_percent", "Current ownership % of the outgoing squad player.", ["out ownership"]),
+            _col("out_horizon_index_3gw", "Unpenalized 0-100 3-GW composite index of the outgoing player (no suspension penalty).", ["out horizon index"]),
+            _col("out_xpts_next_match", "Expected points for the next single fixture for the outgoing player (unpenalized).", ["out xPts next match"]),
+            _col("out_xpts_next_3gw", "Expected points total for the next 3 fixtures for the outgoing player (unpenalized).", ["out xPts 3GW"]),
+            _col("out_next_1", "Next single opponent of the outgoing player.", ["out next opponent"]),
+            _col("in_selected_by_percent", "Current ownership % of the incoming target.", ["in ownership"]),
+            _col("in_p_play", "Selection probability of the incoming target.", ["in p_play"]),
+            _col("in_suspension_risk", "Whether the incoming target is near a yellow-card suspension. Reduces in_transfer_index and in_xpts_next_3gw_adj by 20%.", ["in suspension risk"]),
+            _col("in_yellow_cards", "Season yellow cards of the incoming target.", ["in yellow cards"]),
+            _col("in_red_cards", "Season red cards of the incoming target.", ["in red cards"]),
+            _col("in_next_1", "Next single opponent of the incoming target.", ["in next opponent"]),
+            _col("in_horizon_index_3gw", "Raw unpenalized 0-100 3-GW index of the incoming target.", ["in horizon index"]),
+            _col("in_transfer_index", "Risk-adjusted 3-GW index for incoming target (in_horizon_index_3gw * in_p_play * 0.80 if in_suspension_risk).", ["transfer index"]),
+            _col("horizon_index_gain", "in_transfer_index minus out_horizon_index_3gw (positive > 5.0 = meaningful upgrade).", ["index gain"]),
+            _col("in_xpts_next_match", "Expected points for the next single fixture for the incoming target (unpenalized).", ["in xPts next match"]),
+            _col("in_xpts_next_3gw", "Unpenalized 3-GW expected points total for the incoming target.", ["in xPts 3GW"]),
+            _col("in_xpts_next_3gw_adj", "Risk-adjusted 3-GW expected points for incoming target (in_xpts_next_3gw * in_p_play * 0.80 if in_suspension_risk).", ["in adjusted xPts"]),
+            _col("xpts_gain_3gw", "in_xpts_next_3gw_adj minus out_xpts_next_3gw.", ["xPts gain"]),
         ],
     },
     {
@@ -308,9 +337,10 @@ TEXT_INSTRUCTIONS = """
 - Use `fpl_analytics`.`03_gold`.`fact_manager_gameweek` for gameweek history, bench points, hits, and overall rank.
 - On Metric Views, always evaluate measures with MEASURE(...) and GROUP BY ALL. Filter measures with HAVING, never WHERE.
 - "Latest" always refers to the latest ingested gameweek in the tables, never today's calendar date.
+- For full current-squad queries on `my_squad_metrics`, NEVER add a HAVING or WHERE filter on `Selection Probability`, `Status`, or `Horizon Index 3GW` — always return all 15 squad slots (including backup GK and flagged players).
 
 ## Calculations
-- Never sum or average `Horizon Score`, `Selection Probability`, `Current Form`, or `Next 3 Avg FDR` across unrelated player rows unless explicitly comparing group averages.
+- Never sum or average `Horizon Index 3GW`, `Selection Probability`, `Current Form`, or `Next 3 Avg FDR` across unrelated player rows unless explicitly comparing group averages.
 - For transfer budget checks, use `Selling Price` (not `Current Price`) for outgoing players and `Current Price` for incoming players.
 - Valid FPL squad rules: 15 players (2 GKP, 5 DEF, 5 MID, 3 FWD), max 3 per `Team Short`, Starting XI has 1 GKP, 3–5 DEF, 2–5 MID, 1–3 FWD.
 
@@ -323,6 +353,11 @@ TEXT_INSTRUCTIONS = """
 - Keep answers concise, factual, and strictly tied to the returned SQL rows — never invent players, prices, or injuries.
 - Note clearly if a gameweek may still be incomplete or if `gold_transfer_recommendations` returns fewer rows than requested.
 - State whether a recommended transfer is free or incurs a -4 point hit based on `Free Transfers`.
+
+- `Horizon Index 3GW` (0-100) is a relative 3-gameweek composite rating, NOT expected points for a match.
+- `xPts Next Match` is the Poisson expected FPL points for the NEXT SINGLE fixture; `xPts Next 3GW` is the total across the next 3 fixtures.
+- `Suspension Risk` does NOT reduce `Horizon Index 3GW`, `xPts Next Match`, or `xPts Next 3GW` on owned players — it is informational for the current squad and ONLY penalizes incoming targets (`in_transfer_index`, `in_xpts_next_3gw_adj`) in `gold_transfer_recommendations`.
+- For full current-squad queries on `my_squad_metrics`, NEVER add a HAVING or WHERE filter on `Selection Probability`, `Status`, or `Horizon Index 3GW` — always return all 15 squad slots (including backup GK and flagged players).
 """.strip()
 
 # ---------------------------------------------------------------------------
@@ -346,7 +381,7 @@ SELECT
   `Available Chips`,
   MEASURE(`Selling Price`) AS selling_price_m,
   MEASURE(`Current Price`) AS current_price_m,
-  MEASURE(`Horizon Score`) AS horizon_score,
+  MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw,
   MEASURE(`Selection Probability`) AS selection_prob,
   MEASURE(`Current Form`) AS current_form,
   MEASURE(`Next 3 Avg FDR`) AS next_3_fdr,
@@ -373,18 +408,22 @@ SELECT
   out_selling_price_m,
   out_status,
   out_suspension_risk,
-  out_horizon_score,
+  out_horizon_index_3gw,
   in_name,
   in_team,
   in_price_m,
   in_form,
   in_next_3,
   in_next_3_fdr,
-  in_horizon_score,
-  horizon_score_gain,
+  in_horizon_index_3gw,
+  in_transfer_index,
+  in_suspension_risk,
+  in_yellow_cards,
+  xpts_gain_3gw,
+  horizon_index_gain,
   remaining_bank_m
 FROM `{CATALOG}`.`{SCHEMA}`.`gold_transfer_recommendations`
-ORDER BY horizon_score_gain DESC
+ORDER BY horizon_index_gain DESC
 LIMIT 10
 """.strip(),
         "usage_guidance": (
@@ -402,7 +441,7 @@ SELECT
   out_selling_price_m,
   out_status,
   out_suspension_risk,
-  out_horizon_score,
+  out_horizon_index_3gw,
   out_next_3,
   in_name,
   in_team,
@@ -410,12 +449,16 @@ SELECT
   in_form,
   in_next_3,
   in_next_3_fdr,
-  in_horizon_score,
-  horizon_score_gain,
+  in_horizon_index_3gw,
+  in_transfer_index,
+  in_suspension_risk,
+  in_yellow_cards,
+  xpts_gain_3gw,
+  horizon_index_gain,
   remaining_bank_m
 FROM `{CATALOG}`.`{SCHEMA}`.`gold_transfer_recommendations`
 WHERE position = :position
-ORDER BY horizon_score_gain DESC
+ORDER BY horizon_index_gain DESC
 LIMIT 10
 """.strip(),
         "usage_guidance": (
@@ -441,8 +484,8 @@ SELECT
   `Suspension Risk`,
   `Penalties Order`,
   `Next 3 Opponents`,
-  MEASURE(`Horizon Score`) AS horizon_score,
-  MEASURE(`Horizon Value Score`) AS horizon_value_score,
+  MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw,
+  MEASURE(`Horizon Value Index`) AS horizon_value_index,
   MEASURE(`Selection Probability`) AS selection_prob,
   MEASURE(`Current Form`) AS current_form,
   MEASURE(`Rolling 4GW xGI per 90`) AS xgi_per_90_4gw,
@@ -456,7 +499,7 @@ WHERE `Position` = :position
   AND `Status` = 'a'
 GROUP BY ALL
 HAVING MEASURE(`Selection Probability`) >= 0.75
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 LIMIT 15
 """.strip(),
         "usage_guidance": (
@@ -487,7 +530,7 @@ SELECT
   `Suspension Risk`,
   `Penalties Order`,
   `Next 3 Opponents`,
-  MEASURE(`Horizon Score`) AS horizon_score,
+  MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw,
   MEASURE(`Selection Probability`) AS selection_prob,
   MEASURE(`Current Form`) AS current_form,
   MEASURE(`Rolling 4GW PPM`) AS rolling_4gw_ppm,
@@ -498,7 +541,7 @@ SELECT
 FROM `{CATALOG}`.`{SCHEMA}`.`fpl_metrics`
 WHERE `Player Name` IN (:player_a, :player_b)
 GROUP BY ALL
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 """.strip(),
         "usage_guidance": (
             "Use when comparing two specific players on horizon score, form, xGI/90, nailedness, and fixture difficulty."
@@ -525,7 +568,7 @@ SELECT
   `Current Price`,
   `Status`,
   `Next 3 Opponents`,
-  MEASURE(`Horizon Score`) AS horizon_score,
+  MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw,
   MEASURE(`Selection Probability`) AS selection_prob,
   MEASURE(`Goals Prevented`) AS goals_prevented,
   MEASURE(`Saves per 90`) AS saves_per_90,
@@ -537,7 +580,7 @@ WHERE `Position` = 'GKP'
   AND `Status` = 'a'
 GROUP BY ALL
 HAVING MEASURE(`Selection Probability`) >= 0.75
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 LIMIT 10
 """.strip(),
         "usage_guidance": (
@@ -564,12 +607,12 @@ LIMIT 10
     """.strip(),
             "usage_guidance": (
                 "Use ONLY when asked specifically about injuries, doubts, availability status, or suspension risks "
-                "in the current squad. Do NOT include low Horizon Score or Selection Probability players."
+                "in the current squad. Do NOT include low Horizon Index 3GW or Selection Probability players."
             ),
             "parameters": [],
         },
         {
-            "question": "Which players in my current squad are rotation risks or have a weak Horizon Score?",
+            "question": "Which players in my current squad are rotation risks or have a weak Horizon Index 3GW?",
             "sql": f"""
     SELECT
       `Squad Slot`,
@@ -580,16 +623,16 @@ LIMIT 10
       `Status`,
       `Suspension Risk`,
       MEASURE(`Selection Probability`) AS selection_prob,
-      MEASURE(`Horizon Score`) AS horizon_score
+      MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw
     FROM `{CATALOG}`.`{SCHEMA}`.`my_squad_metrics`
     WHERE `Is Current Squad` = true
     GROUP BY ALL
     HAVING MEASURE(`Selection Probability`) < 0.75
-        OR MEASURE(`Horizon Score`) < 3.0
-    ORDER BY `Is Starter` DESC, horizon_score ASC
+        OR MEASURE(`Horizon Index 3GW`) < 30.0
+    ORDER BY `Is Starter` DESC, horizon_index_3gw ASC
     """.strip(),
             "usage_guidance": (
-                "Use when asked about rotation risks, low minutes probability (< 0.75), or weak upcoming Horizon Scores (< 3.0) "
+                "Use when asked about rotation risks, low minutes probability (< 0.75), or weak upcoming Horizon Index 3GW (< 30) "
                 "in the current squad. Do NOT use for targeted injury or suspension-only questions."
             ),
             "parameters": [],
@@ -648,57 +691,57 @@ ORDER BY `Squad Slot` ASC
 """.strip(),
     },
     {
-        "question": "Which 5 swaps give my squad the biggest Horizon Score boost right now?",
+        "question": "Which 5 swaps give my squad the biggest Horizon Index 3GW boost right now?",
         "sql": f"""
-SELECT out_name, in_name, position, horizon_score_gain, remaining_bank_m
+SELECT out_name, in_name, position, horizon_index_gain, remaining_bank_m
 FROM `{CATALOG}`.`{SCHEMA}`.`gold_transfer_recommendations`
-ORDER BY horizon_score_gain DESC
+ORDER BY horizon_index_gain DESC
 LIMIT 5
 """.strip(),
     },
     {
         "question": "Welche legalen Transfers lohnen sich für mein Mittelfeld am meisten?",
         "sql": f"""
-SELECT out_name, in_name, position, horizon_score_gain, remaining_bank_m
+SELECT out_name, in_name, position, horizon_index_gain, remaining_bank_m
 FROM `{CATALOG}`.`{SCHEMA}`.`gold_transfer_recommendations`
 WHERE position = 'MID'
-ORDER BY horizon_score_gain DESC
+ORDER BY horizon_index_gain DESC
 LIMIT 10
 """.strip(),
     },
     {
-        "question": "Best nailed midfielders at £8.0m or cheaper by Horizon Score.",
+        "question": "Best nailed midfielders at £8.0m or cheaper by Horizon Index 3GW.",
         "sql": f"""
-SELECT `Player Name`, `Team Short`, `Current Price`, MEASURE(`Horizon Score`) AS horizon_score
+SELECT `Player Name`, `Team Short`, `Current Price`, MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw
 FROM `{CATALOG}`.`{SCHEMA}`.`fpl_metrics`
 WHERE `Position` = 'MID' AND `Current Price` <= 8.0 AND `Status` = 'a'
 GROUP BY ALL
 HAVING MEASURE(`Selection Probability`) >= 0.75
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 LIMIT 10
 """.strip(),
     },
     {
         "question": "Top Mittelfeldspieler bis 8 Mio mit hoher Einsatzwahrscheinlichkeit.",
         "sql": f"""
-SELECT `Player Name`, `Team Short`, `Current Price`, MEASURE(`Horizon Score`) AS horizon_score
+SELECT `Player Name`, `Team Short`, `Current Price`, MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw
 FROM `{CATALOG}`.`{SCHEMA}`.`fpl_metrics`
 WHERE `Position` = 'MID' AND `Current Price` <= 8.0 AND `Status` = 'a'
 GROUP BY ALL
 HAVING MEASURE(`Selection Probability`) >= 0.75
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 LIMIT 10
 """.strip(),
     },
     {
         "question": "Top nailed defenders up to £5.5m for the next 3 gameweeks.",
         "sql": f"""
-SELECT `Player Name`, `Team Short`, `Current Price`, MEASURE(`Horizon Score`) AS horizon_score
+SELECT `Player Name`, `Team Short`, `Current Price`, MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw
 FROM `{CATALOG}`.`{SCHEMA}`.`fpl_metrics`
 WHERE `Position` = 'DEF' AND `Current Price` <= 5.5 AND `Status` = 'a'
 GROUP BY ALL
 HAVING MEASURE(`Selection Probability`) >= 0.75
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 LIMIT 10
 """.strip(),
     },
@@ -715,17 +758,17 @@ LIMIT 10
 """.strip(),
     },
     {
-        "question": "Beste Torhüter nach Goals Prevented und Horizon Score.",
+        "question": "Beste Torhüter nach Goals Prevented und Horizon Index 3GW.",
         "sql": f"""
 SELECT
   `Player Name`, `Team Short`,
   MEASURE(`Goals Prevented`) AS goals_prevented,
-  MEASURE(`Horizon Score`) AS horizon_score
+  MEASURE(`Horizon Index 3GW`) AS horizon_index_3gw
 FROM `{CATALOG}`.`{SCHEMA}`.`fpl_metrics`
 WHERE `Position` = 'GKP' AND `Status` = 'a'
 GROUP BY ALL
 HAVING MEASURE(`Selection Probability`) >= 0.75
-ORDER BY horizon_score DESC
+ORDER BY horizon_index_3gw DESC
 LIMIT 10
 """.strip(),
     },

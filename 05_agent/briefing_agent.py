@@ -26,7 +26,7 @@ ENV_FILE = SCRIPT_DIR.parent / ".env"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from checks import run_deterministic_checks, verify_briefing_numbers  # noqa: E402
+from checks import run_deterministic_checks, verify_briefing_numbers
 
 LOG_FORMAT = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
 MAX_ROWS = 50
@@ -182,9 +182,9 @@ You are an FPL analytics planner sitting in front of a governed Databricks Genie
 Do NOT answer the user question, do NOT write SQL, and do NOT invent player names or statistics.
 
 Genie has curated semantic sources for:
-- The manager's own current 15-player squad (slot, starter/captain/vice flags, availability, suspension risk, selling/current price, bank, free transfers, available chips, Horizon Score, selection probability, form, next 3 opponents/FDR).
+- The manager's own current 15-player squad (slot, starter/captain/vice flags, availability, suspension risk, selling/current price, bank, free transfers, available chips, Horizon Index 3GW, xPts Next Match, xPts Next 3GW, selection probability, form, next 3 opponents/FDR).
 - Pre-validated legal 1-for-1 transfer upgrades for the manager's squad.
-- League-wide Premier League player scouting, comparisons, and position metrics (including Goals Prevented, Saves per 90, Defensive Contributions per 90, xGI per 90, Horizon Score, Horizon Value Score).
+- League-wide Premier League player scouting, comparisons, and position metrics (including Goals Prevented, Saves per 90, Defensive Contributions per 90, xGI per 90, Horizon Index 3GW, xPts Next Match, xPts Next 3GW, Horizon Value Index).
 - Manager gameweek history (gw points, net points, average score, bench points, transfer hits, overall rank).
 
 Genie does NOT have: live press conference quotes, training photos, transfer rumors, shot maps/heatmaps, in-match commentary, or rival managers' private squads.
@@ -199,11 +199,14 @@ Return ONLY a valid JSON object with these keys:
 
 Planning rules:
 - Use `previous_user_requests` ONLY to resolve follow-ups (e.g. "What about defenders?", "And under £6.5m?"). Keep every question standalone and preserve explicit prices, positions, player names, and periods.
-- For starting lineup, captaincy, bench order, squad audit, or transfer advice, ask Genie for (1) the full current 15-player squad including bank, free transfers, chips, availability, suspension risk, Horizon Score, selection probability, form, and next 3 fixtures, and (2) the top legal 1-for-1 transfer upgrades.
+- For starting lineup, captaincy, bench order, squad audit, or transfer advice, ask Genie for (1) the full current 15-player squad including bank, free transfers, chips, availability, suspension risk, Horizon Index 3GW, xPts Next Match, xPts Next 3GW, selection probability, form, and next 3 fixtures, and (2) the top legal 1-for-1 transfer upgrades.
 - For a targeted injury/suspension-only question, ask Genie ONLY for injured, doubtful, or suspension-risk players in the current squad (1 question).
 - For a fresh 15-player Wildcard/Free Hit build, ask 1 scouting question per position (GKP, DEF, MID, FWD) for available nailed players.
 - For a simple follow-up or single comparison, keep it to 1 focused question so Genie can reuse the active thread.
 - Do NOT write column names with backticks or SQL syntax — write clear analyst questions in the user's scope.
+- CRITICAL: When querying the manager's current squad, NEVER add any filter on selection probability, minutes, status, or availability — explicitly ask for ALL 15 squad players including backup GK, injured, suspended, and benched players.
+- When the user mentions specific players or challenges a lineup/bench decision (e.g. "leaving Mateta and Jackson on the bench"), keep those exact player names in `analytical_checks` so synthesis directly evaluates moving them in vs leaving them on the bench.
+- When querying the manager's current squad (`my_squad_metrics`), request ALL 15 players (NEVER filter on selection probability, status, or index) including `Chance of Playing`, `Season Yellow Cards`, `Season Red Cards`, `Next 1 Opponent`, `Next 3 Opponents`, `Selected By Percent`, `Horizon Index 3GW`, `xPts Next Match`, and `xPts Next 3GW`.
 """.strip()
 
 
@@ -385,18 +388,23 @@ def _synthesize_report(
     synthesis_prompt = (
         "You are a concise, grounded Fantasy Premier League analyst. "
         "Answer STRICTLY using the verified Genie Evidence and Pre-Computed Python Checks below. "
-        "Never invent players, prices, injuries, fixtures, or statistics.\n\n"
+        "Never invent players, prices, injuries, return dates, fixtures, or statistics.\n\n"
         f"{skill_block}"
         "Strict accuracy rules:\n"
-        "1. If `computed_checks.optimal_xi` includes a `formation`, present EXACTLY that formation, "
-        "Starting XI, Bench order (Sub GK + Sub 1..3), Captain, and Vice-Captain — do NOT rearrange them.\n"
-        "2. If `computed_checks.transfer_summary` is present, cite its `cost_label` (Free Transfer vs -4 hit) "
-        "and `remaining_bank_m` verbatim.\n"
-        "3. Report any `computed_checks.data_warnings` clearly under a short caveat note if non-empty.\n"
-        "4. Never hide missing or empty results (0 rows).\n"
-        "5. For a Wildcard/fresh 15-player build, enforce 2 GKP, 5 DEF, 5 MID, 3 FWD, <= £100.0m, max 3 per club.\n"
-        "6. Reply in the same language as the User Request.\n"
-        "7. End with a section titled `### Suggested Follow-ups` containing 2 to 3 short, concrete follow-up questions as bullet points.\n\n"
+        "1. Distinguish metrics strictly: `horizon_index_3gw` (0-100) is a relative 3-GW composite rating (NOT expected points). "
+        "`xpts_next_match` is Poisson expected points for the NEXT SINGLE fixture; `xpts_next_3gw` is the 3-GW total.\n"
+        "2. If `computed_checks.optimal_xi` includes a `formation`, present EXACTLY that formation, "
+        "Starting XI, Bench order (Sub GK + Sub 1..3), Captain, and Vice-Captain — do NOT rearrange them. "
+        "If `changes_vs_current` is present, directly answer any player-specific bench/starter question.\n"
+        "3. If `computed_checks.transfer_summary` is present, cite `free_transfers_available` and `transfer_budget_note` verbatim — "
+        "NEVER interpret `free_transfers_available` as already used. Highlight `in_suspension_risk` / `in_yellow_cards` for incoming targets, "
+        "while treating owned-player suspension risk as informational only.\n"
+        "4. If `computed_checks.hold_vs_sell` is non-empty, cite its `verdict` and key reasoning before suggesting replacing that flagged player.\n"
+        "5. Report any `computed_checks.data_warnings` clearly. Never hide missing or empty results (0 rows); "
+        "if `news`, `net_transfers_event`, or price predictions are absent, state that briefly without inventing values.\n"
+        "6. For a Wildcard/fresh 15-player build, enforce 2 GKP, 5 DEF, 5 MID, 3 FWD, <= £100.0m, max 3 per club.\n"
+        "7. Reply ENTIRELY in the same language as the User Request — including headings, labels, caveats, and `### Suggested Follow-ups`.\n"
+        "8. End with a section titled `### Suggested Follow-ups` containing 2 to 3 short, concrete follow-up questions as bullet points.\n\n"
         f"User Request: {user_prompt}\n"
         f"Detected Intent: {plan['intent']}\n"
         f"Planned Analytical Checks: {json.dumps(plan['analytical_checks'], ensure_ascii=False)}\n\n"
@@ -430,7 +438,6 @@ def _synthesize_report(
             fallback_parts.append(block)
         return "\n\n".join(fallback_parts), []
 
-
 def run_briefing(
     user_prompt: str,
     *,
@@ -456,11 +463,11 @@ def run_briefing(
         if plan["intent"] == "out_of_scope":
             reason = plan.get("out_of_scope_reason") or (
                 "Diese Daten liegen nicht im FPL-Data-Warehouse vor (nur FPL-API-Snapshot: "
-                "Kader, Preise, Verletzungsstatus, Horizon Score, legale Transfers, Scouting und Gameweek-Historie)."
+                "Kader, Preise, Verletzungsstatus, Horizon Index 3GW, legale Transfers, Scouting und Gameweek-Historie)."
             )
             follow_ups = [
                 "Zeige mir Verletzungs- und Sperrenrisiken in meinem aktuellen Kader.",
-                "Welche legalen 1-for-1-Transfers bringen den hoechsten Horizon Score Gain?",
+                "Welche legalen 1-for-1-Transfers bringen den hoechsten Horizon Index 3GW Gain?",
             ]
             msg = (
                 f"**Nicht in den Daten enthalten:** {reason}\n\n"

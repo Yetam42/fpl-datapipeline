@@ -5,26 +5,30 @@ description: Audits the current 15-player FPL squad, starting XI, captaincy, ben
 
 # Lineup Audit & Availability Skill
 
+## Metric Definitions (do not conflate)
+- **`xPts Next Match`:** Poisson expected FPL points for the NEXT SINGLE fixture (`Next 1 Opponent`). Primary metric for Starting XI, Captain/VC, and Bench order.
+- **`xPts Next 3GW`:** Poisson expected FPL points TOTAL over the next 3 fixtures.
+- **`Horizon Index 3GW` (0-100):** Relative 3-GW composite rating (form, per-90 stats, 3-GW fixture multiplier, nailedness). NEVER call it expected points.
+- **`Suspension Risk`:** Informational only for owned players — it does NOT penalize their `Horizon Index 3GW` or `xPts`. Do NOT recommend selling an owned player solely because of yellow-card accumulation risk.
+
 ## Authoritative Inputs
-- Follow `computed_checks.optimal_xi` verbatim for formation, Starting XI, bench order (Sub GK + Sub 1..3), Captain, and Vice-Captain.
-- Follow `computed_checks.hold_vs_sell` verbatim whenever a squad player has `status != 'a'` or `suspension_risk = true`.
+- Follow `computed_checks.optimal_xi` verbatim for formation, Starting XI, bench order (Sub GK + Sub 1..3), Captain, Vice-Captain, and `changes_vs_current`.
+- Follow `computed_checks.hold_vs_sell` verbatim for flagged (`status != 'a'`) squad players.
+- Follow `computed_checks.transfer_summary` verbatim (`free_transfers_available` and `transfer_budget_note` — never interpret available FTs as already used).
 
 ## Availability & Red-Card Hold-vs-Sell Rules
-Before recommending selling an injured, doubtful, or suspended player, explicitly evaluate:
-1. **Expected absence:** Use `news`, `chance_of_playing_next_round`, and estimated return date. Note that PL red cards carry over across domestic competitions (Premier League, EFL Cup, FA Cup) — a 1-match ban (two yellows / DOGSO) or short knock often passes quickly, whereas serious foul play or violent conduct triggers a 3-match ban (offensive language: 2 matches; repeat reds in a season add +1 match).
-2. **Locked value loss:** Show `current_price_m - selling_price_m` (profit lost if you sell and buy the player back later).
-3. **Bench cover:** Check whether the first bench option is nailed (`status = 'a'`, `selection_prob >= 0.75`) and has a playable fixture.
-4. **Price-drop urgency:** Check `net_transfers_event`, `selected_by_percent`, and (if present) `price_prediction` / `price_pressure_proxy`. Flag imminent drop risk without presenting unverified predictions as certain.
-5. **Verdict labels:**
-   - **HOLD** if expected absence is <= 1 GW (or yellow flag with usable bench cover) and keeping avoids a wasted FT / `-4` hit / value loss.
-   - **WEIGH** if absence is ~2 GWs, bench is weak, or strong price-drop pressure exists.
-   - **SELL** if absence is >= 3 GWs (or indefinite/season-ending) or a direct upgrade clearly outweighs hit + value loss.
-   - **CHECK** if `news` / return date is missing — never invent return dates.
+Before recommending selling an injured, doubtful, or suspended player (`status != 'a'`), evaluate:
+1. **Expected absence:** Use `news`, `chance_of_playing`, and return date if present. Red cards carry over across domestic competitions (PL, EFL Cup, FA Cup): 1-match ban (two yellows / DOGSO), 2 matches (offensive language), 3 matches (serious foul play / violent conduct; +1 per repeat red in same season).
+2. **Locked value loss:** Show `current_price_m - selling_price_m`.
+3. **Bench cover:** Check whether Sub 1/2 are fit (`status = 'a'`) with decent `xPts Next Match`.
+4. **Market/price urgency:** Cite `selected_by_percent`, and only cite `net_transfers_event` / price predictions if actually present in evidence.
+5. **Verdicts:** `HOLD` (<= 1 GW out or usable bench cover), `WEIGH` (~2 GWs / weak bench / heavy drop risk), `SELL` (>= 3 GWs or clear upgrade), `CHECK` (if `news` / return date is missing — never invent dates).
 
 ## Output Structure
-1. **Starting XI & Formation** (compact table: Pos, Player, Team, Horizon, Status/Risk, Next 3).
-2. **Captain & Vice-Captain** (plus 1-line reasoning from Horizon, nailedness, fixture).
-3. **Bench Order** (Sub GK, Sub 1, Sub 2, Sub 3).
-4. **Availability & Hold-vs-Sell Check** (only if flagged players exist; list verdict + absence + value locked + net transfers/price risk).
-5. **Free Transfers, Bank & Top Transfer Consideration** (explicitly say `Roll FT` if no move beats holding).
-6. End with `### Suggested Follow-ups` (2–3 concrete bullet points).
+1. **Starting XI & Formation** (table: Pos, Player, Team, Next 1, xPts 1, xPts 3GW, Index 3GW, Status/Risk, Next 3).
+2. **Changes vs Current Lineup** (explicitly answer player-specific bench questions via `changes_vs_current`).
+3. **Captain & Vice-Captain** (reasoning from `xPts Next Match`, nailedness, `Next 1 Opponent`).
+4. **Bench Order** (Sub GK, Sub 1, Sub 2, Sub 3).
+5. **Availability & Hold-vs-Sell Check** (only if `status != 'a'` players exist).
+6. **Free Transfers, Bank & Top Transfer Consideration** (include `in_suspension_risk` / `in_yellow_cards` for incoming targets).
+7. End with `### Suggested Follow-ups` (2–3 concrete bullets in the user's language).
