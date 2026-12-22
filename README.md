@@ -50,29 +50,31 @@ fpl-datapipeline/
 ├── 02_silver/
 │   └── 02_silver.ipynb          # Cleaning, typing, suspension & squad validation
 ├── 03_gold/
-│   ├── 03_gold_fpl.ipynb        # Star Schema, Horizon Score & legal transfer engine
+│   ├── 03_gold_fpl.ipynb        # Star Schema, Horizon Index 3GW, Poisson xPts & Transfer Engine
 │   └── 03_semantic_layer.ipynb  # Unity Catalog Metric Views (fpl_metrics, my_squad_metrics)
 ├── 05_agent/
 │   ├── app.py                   # 4-tab Streamlit dashboard (Audit, Transfers, Scouting, AI)
-│   ├── briefing_agent.py        # Genie + Gemini grounded briefing pipeline
+│   ├── briefing_agent.py        # Databricks Serving + Genie v2 agentic loop (multi-turn, SKILL.md)
+│   ├── checks.py                # Deterministic XI, hold-vs-sell, transfer & grounding checks
+│   ├── genie_space.py           # Genie space definition as code (instructions, columns, SQL examples)
+│   ├── setup_genie.py           # Validates SQL against warehouse & deploys Genie updates (--update)
+│   ├── skills/                  # Task-specific SKILL.md templates
+│   │   ├── lineup-audit/SKILL.md
+│   │   ├── transfer-scout/SKILL.md
+│   │   └── wildcard-planner/SKILL.md
 │   └── test_gold_and_genie.py   # End-to-end Gold & Genie verification checks
-├── docs/                        # Dashboard screenshots
-├── run_pipeline.ipynb           # Manual UI orchestrator notebook
 └── README.md
 ```
 
 ---
 
-## Horizon Score & Transfer Engine
+## Scoring Engine (`Horizon Index 3GW`, Poisson `xPts` & Transfer Engine)
 
-`dim_player` computes a position-specific **Horizon Score** over the next 3 Gameweeks:
+`dim_player` separates relative squad-strength ratings from match-level expected points — neither penalizes owned players for `p_play` or `is_suspension_risk`:
 
-- **Sample-Size & Playing-Time Guards:** Rolling 4-GW per-90 metrics apply 180-minute Bayesian shrinkage to prevent 15-minute cameos from inflating rates, scaled by `nailedness_mult` (75% recent 4-GW minutes, 25% season minutes), `p_play`, and `is_suspension_risk`.
-- **Position-Specific Weighting:**
-  - **FWD:** Form, shrunk `xG/90` & `xA/90`, `Threat/90`, `BPS/90`, penalty order, and opponent `xGC`.
-  - **MID:** Form, shrunk `xGI/90`, `Creativity/90`, `defensive_contribution_per_90`, `BPS/90`, penalty order, and a 75%/25% attacking/defensive fixture blend.
-  - **DEF:** Form, own-team clean-sheet solidity (`team_rolling_xg_against`), `defensive_contribution_per_90`, attacking `xGI/90`, `BPS/90`, and a 70%/30% defensive/attacking fixture blend.
-  - **GKP:** Form, own-team defensive solidity, `saves_per_90`, `goals_prevented`, `BPS/90`, and opponent `xG`.
+- **`horizon_index_3gw` (0–100):** Relative 3-GW composite rating (NOT expected points). Combines position-specific weights (form, 180-min shrunk per-90 stats, `defensive_contribution_per_90`, `saves_per_90`, `goals_prevented`, `BPS/90`, penalty order), a multiplicative 3-GW fixture factor, and `nailedness_mult` (75% recent 4-GW minutes, 25% season minutes). Normalized by price as `horizon_value_index`.
+- **`xpts_next_match` & `xpts_next_3gw`:** Underfitted, parameter-free expected points model using FPL scoring weights and Poisson clean-sheet / goals-conceded expectations (`exp(-λ_GC)`), using `next_1_opponent` for the next single fixture and the 3-GW average opponent profile (×3) for the 3-GW horizon.
+- **Asymmetric Transfer Risk (`gold_transfer_recommendations`):** Outgoing owned players keep their unpenalized scores (`is_suspension_risk` is informational only). Incoming targets apply `in_p_play` and a `0.80×` multiplier if `in_suspension_risk = true` to compute `in_transfer_index` and `in_xpts_next_3gw_adj`. Upgrades require `horizon_index_gain > 5.0`, legal budget (`out_selling_price_m + bank_m >= in_price_m`), and max 3 players per club.
 
 ---
 
@@ -83,17 +85,15 @@ Create a `.env` file in the repository root:
 
 ```env
 # FPL Manager ID (from your FPL Points/Team URL)
-FPL_MANAGER_ID=11422561
+FPL_MANAGER_ID=<your-fpl-manager-id>
 
-# Databricks Connection
-DATABRICKS_HOST=https://<your-workspace>.cloud.databricks.com
-DATABRICKS_TOKEN=dapi...
-DATABRICKS_WAREHOUSE_ID=<sql-warehouse-id>
-DATABRICKS_PROJECT_DIR=/Workspace/Users/<your-email>/fpl-datapipeline
-
-# Databricks Genie & Gemini
+# Databricks Genie & Serving Endpoint (defaults to DATABRICKS_HOST / DATABRICKS_TOKEN if omitted)
 GENIE_SPACE_ID=<genie-space-id>
-GEMINI_API_KEY=AIza...
+OPENAI_BASE_URL=${DATABRICKS_HOST}/serving-endpoints
+OPENAI_API_KEY=${DATABRICKS_TOKEN}
+OPENAI_MODEL=databricks-gpt-oss-20b
+# Optional larger model just for synthesis:
+# OPENAI_SYNTHESIS_MODEL=databricks-gpt-oss-120b
 ```
 
 ### 2. Dependencies & Browser Auth
