@@ -379,10 +379,14 @@ def _synthesize_report(
         for item in evidence
     ]
 
+    skill_instructions = load_skill_body(plan["intent"])
+    skill_block = f"Task Skill Guidelines:\n{skill_instructions}\n\n" if skill_instructions else ""
+
     synthesis_prompt = (
         "You are a concise, grounded Fantasy Premier League analyst. "
         "Answer STRICTLY using the verified Genie Evidence and Pre-Computed Python Checks below. "
         "Never invent players, prices, injuries, fixtures, or statistics.\n\n"
+        f"{skill_block}"
         "Strict accuracy rules:\n"
         "1. If `computed_checks.optimal_xi` includes a `formation`, present EXACTLY that formation, "
         "Starting XI, Bench order (Sub GK + Sub 1..3), Captain, and Vice-Captain — do NOT rearrange them.\n"
@@ -537,6 +541,32 @@ def generate_briefing_with_logs(user_prompt: str) -> tuple[str, list[str]]:
 def generate_briefing(user_prompt: str) -> str:
     """CLI-kompatibler Wrapper."""
     return run_briefing(user_prompt).report
+
+SKILLS_DIR = SCRIPT_DIR / "skills"
+INTENT_TO_SKILL = {
+    "lineup_audit": "lineup-audit",
+    "transfer_advice": "transfer-scout",
+    "scouting": "transfer-scout",
+    "comparison": "transfer-scout",
+    "wildcard": "wildcard-planner",
+}
+
+
+def load_skill_body(intent: str) -> str:
+    """Laedt nur das passende SKILL.md ohne YAML-Frontmatter fuer den erkannten Intent."""
+    skill_name = INTENT_TO_SKILL.get(intent)
+    if not skill_name:
+        return ""
+    skill_file = SKILLS_DIR / skill_name / "SKILL.md"
+    if not skill_file.exists():
+        return ""
+    content = skill_file.read_text(encoding="utf-8").strip()
+    if content.startswith("---"):
+        parts = content.split("---", 2)
+        if len(parts) == 3:
+            content = parts[2].strip()
+    logger.info("[skill] Loaded '%s' (%d chars)", skill_name, len(content))
+    return content
 
 
 if __name__ == "__main__":
