@@ -4,29 +4,37 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import timedelta
 import json
 import logging
 import os
 from pathlib import Path
-import random
 import re
 import sys
 import threading
 import time
 from typing import Any, Callable
 
-from databricks.sdk import WorkspaceClient
-from dotenv import load_dotenv
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+try:
+    from dotenv import load_dotenv
+except ImportError:  # python-dotenv ist optional (z. B. mobiler Pfad)
+    def load_dotenv(*args: Any, **kwargs: Any) -> bool:
+        return False
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-ENV_FILE = SCRIPT_DIR.parent / ".env"
+PROJECT_ROOT = SCRIPT_DIR.parent
+ENV_FILE = PROJECT_ROOT / ".env"
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from checks import run_deterministic_checks, verify_briefing_numbers
+from shared.databricks_rest import (
+    DatabricksRestClient,
+    LLMRequestError,
+    chat_completions,
+)
 
 LOG_FORMAT = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
 MAX_ROWS = 50
@@ -86,13 +94,7 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY") or TOKEN
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "databricks-gpt-oss-20b")
 OPENAI_SYNTHESIS_MODEL = os.getenv("OPENAI_SYNTHESIS_MODEL") or OPENAI_MODEL
 
-w = WorkspaceClient(host=HOST, token=TOKEN)
-llm = OpenAI(
-    base_url=OPENAI_BASE_URL,
-    api_key=OPENAI_API_KEY,
-    timeout=60.0,
-    max_retries=0,
-)
+client = DatabricksRestClient(host=HOST, token=TOKEN)
 
 
 def _extract_text(content: Any) -> str:
@@ -135,46 +137,46 @@ def call_llm(
     stage: str = "llm",
 ) -> str:
     """Ruft den Databricks Serving Endpoint mit sauberem Retry bei transienten Fehlern auf."""
-    retryable = {429, 500, 502, 503, 504}
-    last_err: Exception | None = None
 
-    for attempt in range(1, 3):
-        t0 = time.perf_counter()
-        logger.info("[%s] Calling '%s' (attempt %d/2)...", stage, model, attempt)
-        try:
-            resp = llm.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-            )
-            text = _extract_text(resp.choices[0].message.content)
-            usage = getattr(resp, "usage", None)
-            token_info = (
-                f"tokens={usage.prompt_tokens}/{usage.completion_tokens}"
-                if usage and getattr(usage, "prompt_tokens", None) is not None
-                else "tokens=n/a"
-            )
-            logger.info(
-                "[%s] Success in %.2fs (%s, chars=%d)",
-                stage, time.perf_counter() - t0, token_info, len(text),
-            )
-            return text
-        except (APITimeoutError, APIConnectionError) as exc:
-            last_err = exc
-            logger.warning("[%s] Timeout/connection error on '%s': %s", stage, model, exc)
-            if attempt == 2:
-                break
-            time.sleep(1.5 + random.uniform(0.1, 0.5))
-        except APIStatusError as exc:
-            last_err = exc
-            if exc.status_code not in retryable or attempt == 2:
-                logger.error("[%s] HTTP %s from '%s': %s", stage, exc.status_code, model, exc)
-                raise
-            wait_s = 1.5 * attempt + random.uniform(0.1, 0.5)
-            logger.warning("[%s] HTTP %s from '%s'; retry in %.1fs...", stage, exc.status_code, model, wait_s)
-            time.sleep(wait_s)
+    def _on_attempt(attempt: int, total: int) -> None:
+        logger.info("[%s] Calling '%s' (attempt %d/%d)...", stage, model, attempt, total)
 
-    raise RuntimeError(f"Serving endpoint '{model}' failed at stage '{stage}': {last_err}")
+    def _on_retry(attempt: int, status_code: int | None, err: str, wait_s: float) -> None:
+        if status_code is None:
+            logger.warning("[%s] Timeout/connection error on '%s': %s", stage, model, err)
+        else:
+            logger.warning("[%s] HTTP %s from '%s'; retry in %.1fs...", stage, status_code, model, wait_s)
+
+    t0 = time.perf_counter()
+    try:
+        resp = chat_completions(
+            OPENAI_BASE_URL,
+            OPENAI_API_KEY,
+            messages,
+            model=model,
+            temperature=temperature,
+            timeout=60.0,
+            max_attempts=2,
+            on_attempt=_on_attempt,
+            on_retry=_on_retry,
+        )
+    except LLMRequestError as exc:
+        if exc.status_code:
+            logger.error("[%s] HTTP %s from '%s': %s", stage, exc.status_code, model, exc)
+        raise RuntimeError(f"Serving endpoint '{model}' failed at stage '{stage}': {exc}") from exc
+
+    text = _extract_text((resp.get("choices") or [{}])[0].get("message", {}).get("content"))
+    usage = resp.get("usage")
+    token_info = (
+        f"tokens={usage['prompt_tokens']}/{usage['completion_tokens']}"
+        if usage and usage.get("prompt_tokens") is not None
+        else "tokens=n/a"
+    )
+    logger.info(
+        "[%s] Success in %.2fs (%s, chars=%d)",
+        stage, time.perf_counter() - t0, token_info, len(text),
+    )
+    return text
 
 
 PLANNER_SYSTEM_PROMPT = """
@@ -270,21 +272,14 @@ def ask_genie(
 
     try:
         if continue_conversation_id:
-            msg = w.genie.create_message_and_wait(
-                space_id=SPACE_ID,
-                conversation_id=continue_conversation_id,
-                content=question,
-                timeout=timedelta(minutes=3),
-            )
+            created = client.genie_create_message(SPACE_ID, continue_conversation_id, question)
+            conv_id = continue_conversation_id
         else:
-            msg = w.genie.start_conversation_and_wait(
-                space_id=SPACE_ID,
-                content=question,
-                timeout=timedelta(minutes=3),
-            )
+            created = client.genie_start_conversation(SPACE_ID, question)
+            conv_id = created.get("conversation_id")
+        msg_id = created.get("message_id")
+        msg = client.genie_wait_for_message(SPACE_ID, conv_id, msg_id, timeout=180.0)
 
-        conv_id = msg.conversation_id
-        msg_id = getattr(msg, "id", None) or getattr(msg, "message_id", None)
         conv_url = f"{HOST}/genie/rooms/{SPACE_ID}/chats/{conv_id}" if conv_id else ""
         logger.info("[genie %d/%d] Responded in %.2fs (conversation_id=%s)", idx, total, time.perf_counter() - t0, conv_id)
 
@@ -301,22 +296,28 @@ def ask_genie(
         }
 
         summaries: list[str] = []
-        for att in msg.attachments or []:
-            if att.text and att.text.content:
-                summaries.append(att.text.content.strip())
-            if att.query and att.query.query and att.attachment_id and msg_id:
-                output["sql"] = att.query.query.strip()
+        attachments = msg.get("attachments")
+        if attachments is None and msg_id:
+            attachments = client.genie_get_attachments(SPACE_ID, conv_id, msg_id)
+        for att in attachments or []:
+            text_content = ((att.get("text") or {}).get("content") or "").strip()
+            if text_content:
+                summaries.append(text_content)
+            query_obj = att.get("query") or {}
+            attachment_id = att.get("attachment_id")
+            if query_obj.get("query") and attachment_id and msg_id:
+                output["sql"] = query_obj["query"].strip()
                 logger.info("[genie %d/%d] SQL: %s", idx, total, " ".join(output["sql"].split()))
-                res = w.genie.get_message_attachment_query_result(
-                    space_id=SPACE_ID,
-                    conversation_id=conv_id,
-                    message_id=msg_id,
-                    attachment_id=att.attachment_id,
+                res = client.genie_get_attachment_query_result(
+                    SPACE_ID, conv_id, msg_id, attachment_id
                 )
-                stmt = res.statement_response
-                if stmt and stmt.manifest and stmt.manifest.schema and stmt.result and stmt.result.data_array:
-                    cols = [c.name for c in (stmt.manifest.schema.columns or [])]
-                    all_rows = stmt.result.data_array or []
+                stmt = res.get("statement_response") or {}
+                manifest = stmt.get("manifest") or {}
+                schema = manifest.get("schema") or {}
+                result = stmt.get("result") or {}
+                if schema.get("columns") and result.get("data_array"):
+                    cols = [c.get("name") for c in (schema.get("columns") or [])]
+                    all_rows = result.get("data_array") or []
                     output["columns"] = cols
                     output["total_rows"] = len(all_rows)
                     output["truncated"] = len(all_rows) > MAX_ROWS
@@ -549,7 +550,7 @@ def generate_briefing(user_prompt: str) -> str:
     """CLI-kompatibler Wrapper."""
     return run_briefing(user_prompt).report
 
-SKILLS_DIR = SCRIPT_DIR / "skills"
+SKILLS_DIR = Path(os.environ.get("FPL_SKILLS_DIR") or (SCRIPT_DIR / "skills"))
 INTENT_TO_SKILL = {
     "lineup_audit": "lineup-audit",
     "transfer_advice": "transfer-scout",

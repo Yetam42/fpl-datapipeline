@@ -224,3 +224,9 @@ __marimo__/
 
 05_agent/genie_space_backup.json
 05_agent/genie_space_preview.json
+
+06_android/.gradle/
+06_android/**/build/
+06_android/local.properties
+06_android/**/*.jks
+06_android/**/*.keystore
