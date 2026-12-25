@@ -226,7 +226,24 @@ __marimo__/
 05_agent/genie_space_preview.json
 
 06_android/.gradle/
+06_android/.gradle-home/
+06_android/.kotlin/
 06_android/**/build/
 06_android/local.properties
 06_android/**/*.jks
 06_android/**/*.keystore
+06_android/06_android/
+06_android/android/
+06_android/caches/
+06_android/daemon/
+06_android/.idea/
+06_android/jdk25/
+06_android/kotlin-profile/
+06_android/native/
+06_android/notifications/
+06_android/.tmp/
+06_android/wrapper/
+06_android/.gradle/
+06_android/local.properties
+**/build/
+*.tar.gz

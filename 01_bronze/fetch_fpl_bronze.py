@@ -75,6 +75,15 @@ def run_fetch(
     """Fuehrt die komplette Bronze-Ingestion aus (mode: "full" oder "squad_only")."""
     load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 
+    if on_log is None or on_log is print:
+        def _default_log(*args, **kwargs):
+            kwargs.setdefault("flush", True)
+            print(*args, **kwargs)
+        on_log = _default_log
+    else:
+        _raw_log = on_log
+        on_log = lambda *args, **_kwargs: _raw_log(" ".join(str(a) for a in args))
+
     squad_only = mode == "squad_only"
     manager_id = int(os.environ["FPL_MANAGER_ID"])
     pipeline_path = os.environ["DATABRICKS_PIPELINE_PATH"]
@@ -271,7 +280,7 @@ def run_fetch(
         )
 
         if project_dir:
-            on_log(f"Submitting 3-stage Medallion job from {project_dir}...", flush=True)
+            on_log(f"Submitting 3-stage Medallion job from {project_dir}...")
             run_id = client.submit_job_run(
                 run_name="fpl_medallion_update",
                 tasks=[
@@ -292,7 +301,7 @@ def run_fetch(
                 ],
             )
             run_meta = client.get_run(run_id)
-            on_log(f"Track live progress: {run_meta.get('run_page_url')}\n", flush=True)
+            on_log(f"Track live progress: {run_meta.get('run_page_url')}\n")
 
             final_run = client.wait_for_run(run_id, on_log=on_log)
             overall_res = ((final_run.get("state") or {}).get("result_state")) or ""
